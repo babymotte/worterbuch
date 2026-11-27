@@ -58,21 +58,27 @@ pub fn schedule_trim() {
     *guard = Some(handle);
 }
 
-#[cfg(any(
-    target_os = "android",
-    target_os = "fuchsia",
-    target_os = "linux",
-    target_os = "cygwin",
+#[cfg(all(
+    any(
+        target_os = "android",
+        target_os = "fuchsia",
+        target_os = "linux",
+        target_os = "cygwin",
+    ),
+    target_env = "gnu"
 ))]
 fn trim_now() -> bool {
     unsafe { libc::malloc_trim(0) != 0 }
 }
 
-#[cfg(not(any(
-    target_os = "android",
-    target_os = "fuchsia",
-    target_os = "linux",
-    target_os = "cygwin",
+#[cfg(not(all(
+    any(
+        target_os = "android",
+        target_os = "fuchsia",
+        target_os = "linux",
+        target_os = "cygwin",
+    ),
+    target_env = "gnu"
 )))]
 fn trim_now() -> bool {
     false
