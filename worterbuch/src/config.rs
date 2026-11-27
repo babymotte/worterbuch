@@ -165,6 +165,7 @@ pub struct Config {
     pub keepalive_time: Option<Duration>,
     pub keepalive_interval: Option<Duration>,
     pub keepalive_retries: Option<u32>,
+    pub tcp_user_timeout: Duration,
     pub send_timeout: Duration,
     pub channel_buffer_size: usize,
     pub channel_buffer_timeout: Duration,
@@ -329,6 +330,11 @@ impl Config {
             self.keepalive_retries = Some(val);
         }
 
+        if let Ok(val) = env::var(prefix.to_owned() + "_TCP_USER_TIMEOUT") {
+            let secs = val.parse().to_interval()?;
+            self.tcp_user_timeout = Duration::from_secs(secs);
+        }
+
         if let Ok(val) = env::var(prefix.to_owned() + "_SEND_TIMEOUT") {
             let secs = val.parse().to_interval()?;
             self.send_timeout = Duration::from_secs(secs);
@@ -470,6 +476,7 @@ impl Config {
             keepalive_time: None,
             keepalive_interval: None,
             keepalive_retries: None,
+            tcp_user_timeout: Duration::from_secs(5),
             send_timeout: Duration::from_secs(60),
             channel_buffer_size: 1_000,
             channel_buffer_timeout: Duration::from_secs(10),
@@ -606,7 +613,7 @@ impl From<&Config> for TcpSocketConfig {
             keepalive_time: config.keepalive_time,
             keepalive_interval: config.keepalive_interval,
             keepalive_retries: config.keepalive_retries,
-            send_timeout: config.send_timeout,
+            send_timeout: config.tcp_user_timeout,
         }
     }
 }
