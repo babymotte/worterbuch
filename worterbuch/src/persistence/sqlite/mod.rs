@@ -262,7 +262,7 @@ async fn run_loop(
                         update_grave_goods(&mut db, client_id, grave_goods, tx)
                     }
                     StoreAction::Load(tx) => {
-                        let _ = tx.send(load(&mut db, config.clone()));
+                        let _ = tx.send(load(&mut db, &config));
                         Ok(())
                     },
                     StoreAction::Flush(tx) => {
@@ -353,7 +353,25 @@ fn update_grave_goods(
     Ok(())
 }
 
-fn load(db: &mut SqliTrie, config: Config) -> PersistenceResult<Worterbuch> {
+fn load(db: &mut SqliTrie, config: &Config) -> PersistenceResult<Worterbuch> {
+    match try_load(db, config.clone()) {
+        Ok(wb) => Ok(wb),
+        Err(e) => {
+            if let Err(e) = clear_last_persisted(config) {
+                error!("Could not remove last-persisted file: {e}");
+            }
+            Err(e)
+        }
+    }
+}
+
+fn clear_last_persisted(config: &Config) -> PersistenceResult<()> {
+    let timestamp_file_path = PathBuf::from(&config.data_dir).join(TIMESTAMP_FILE_NAME);
+    fs::remove_file(timestamp_file_path)?;
+    Ok(())
+}
+
+fn try_load(db: &mut SqliTrie, config: Config) -> PersistenceResult<Worterbuch> {
     info!("Loading data from SQLite …");
 
     let mut store = Store::default();
@@ -365,7 +383,7 @@ fn load(db: &mut SqliTrie, config: Config) -> PersistenceResult<Worterbuch> {
 
     store.count_entries();
     info!("Data load complete.");
-    Ok(Worterbuch::with_store(store, config.to_owned()))
+    Ok(Worterbuch::with_store(store, config))
 }
 
 /// Loads the store from an SQLite file without modifying it and also returns all keys in load

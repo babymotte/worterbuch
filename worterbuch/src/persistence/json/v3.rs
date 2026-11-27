@@ -395,3 +395,8 @@ fn validate_checksum(data: &[u8], checksum: &str) -> PersistenceResult<()> {
         Err(PersistenceError::ChecksumMismatch)
     }
 }
+
+pub(crate) async fn clear_last_persisted(config: &Config) -> PersistenceResult<()> {
+    let last_persisted = file_paths(config, false).await?.4;
+    Ok(fs::remove_file(last_persisted).await?)
+}

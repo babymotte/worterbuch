@@ -130,7 +130,7 @@ async fn remove_json_store(config: &Config) {
 }
 
 async fn convert(config: &Config, db_path: &Path) -> PersistenceResult<Option<usize>> {
-    let worterbuch = json::load(config.clone()).await?;
+    let worterbuch = json::load(config).await?;
     if worterbuch.len() == 0 {
         return Ok(None);
     }

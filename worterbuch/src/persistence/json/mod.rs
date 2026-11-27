@@ -40,7 +40,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
 };
 use tosub::Subsystem;
-use tracing::{debug, info, instrument, warn};
+use tracing::{debug, error, info, instrument, warn};
 use worterbuch_common::{
     ClientId, ValueEntry,
     protocol::v1::{GraveGoods, Key, LastWill},
@@ -68,7 +68,7 @@ pub(crate) async fn synchronous(
 }
 
 #[instrument(skip(config), err)]
-pub(crate) async fn load(config: Config) -> PersistenceResult<Worterbuch> {
+pub(crate) async fn load(config: &Config) -> PersistenceResult<Worterbuch> {
     info!("Trying to load v3 persistence file …");
     match v3::load(config.clone()).await {
         Ok(wb) => Ok(wb),
@@ -80,7 +80,15 @@ pub(crate) async fn load(config: Config) -> PersistenceResult<Worterbuch> {
                 Err(e) => {
                     warn!("Could not load persistence file: {e}");
                     info!("Trying to load v1 persistence file …");
-                    v1::load(config).await
+                    match v1::load(config.clone()).await {
+                        Ok(wb) => Ok(wb),
+                        Err(e) => {
+                            if let Err(e) = v3::clear_last_persisted(config).await {
+                                error!("Could not remove last-persisted file: {e}");
+                            }
+                            Err(e)
+                        }
+                    }
                 }
             }
         }
@@ -133,7 +141,7 @@ impl PersistentStorage for PersistentJsonStorage {
     }
 
     async fn load(&self, _: &Config) -> PersistenceResult<Worterbuch> {
-        load(self.config.clone()).await
+        load(&self.config).await
     }
 
     async fn clear(&self) -> PersistenceResult<()> {
