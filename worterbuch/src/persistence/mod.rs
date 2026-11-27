@@ -36,14 +36,17 @@ pub(crate) use crate::persistence::sqlite::load_store_with_keys;
 use crate::persistence::turso::PersistentTursoStore;
 use crate::{
     Config, PersistenceMode, Worterbuch,
-    persistence::{error::PersistenceResult, json::PersistentJsonStorage},
+    persistence::{
+        error::{PersistenceResult, RestoreOutcome},
+        json::PersistentJsonStorage,
+    },
     server::common::CloneableWbApi,
 };
 use lazy_static::lazy_static;
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tosub::Subsystem;
-use tracing::{debug, info, trace, warn};
+use tracing::{debug, trace};
 use worterbuch_common::{
     ClientId, INTERNAL_CLIENT_ID, ValueEntry, is_grave_goods_topic, is_last_will_topic,
     protocol::v1::{
@@ -264,7 +267,7 @@ impl PersistentStorageImpl {
         }
     }
 
-    pub async fn load(&self, config: Config) -> Worterbuch {
+    pub async fn load(&self, config: Config) -> RestoreOutcome {
         let res = match self {
             PersistentStorageImpl::Json(s) => s.load(&config).await,
             #[cfg(feature = "redb")]
@@ -273,16 +276,14 @@ impl PersistentStorageImpl {
             PersistentStorageImpl::SQLite(s) => s.load(&config).await,
             #[cfg(feature = "turso")]
             PersistentStorageImpl::Turso(s) => s.load(&config).await,
-            PersistentStorageImpl::Noop => Ok(Worterbuch::with_config(config.clone())),
+            PersistentStorageImpl::Noop => {
+                return RestoreOutcome::Disabled(Worterbuch::with_config(config));
+            }
         };
 
         match res {
-            Ok(it) => it,
-            Err(e) => {
-                warn!("Could not restore worterbuch from persistence: {e}");
-                info!("Starting empty instace.");
-                Worterbuch::with_config(config)
-            }
+            Ok(it) => RestoreOutcome::Restored(it),
+            Err(e) => RestoreOutcome::Fallback(Worterbuch::with_config(config), e),
         }
     }
 
@@ -336,34 +337,36 @@ pub(crate) async fn restore(
     subsys: &Subsystem,
     config: Config,
     api: CloneableWbApi,
-) -> PersistenceResult<Worterbuch> {
+) -> PersistenceResult<RestoreOutcome> {
     let persistent_storage = get_storage_instance(subsys, config.clone(), api).await?;
 
     let restore = config.role.restore_from_persistence();
 
-    let mut wb = if restore {
+    let mut outcome = if restore {
         debug!("Restoring worterbuch from persistence …");
         persistent_storage.load(config.clone()).await
     } else {
         debug!("Persistence is disabled, starting empty worterbuch instance.");
-        Worterbuch::with_config(config.clone())
+        RestoreOutcome::Disabled(Worterbuch::with_config(config.clone()))
     };
 
-    wb.set_persistent_storage(persistent_storage);
-    wb.internal_set(
-        topic!(SYSTEM_TOPIC_ROOT, SYSTEM_TOPIC_STORE, SYSTEM_TOPIC_MODE),
-        json!(config.persistence_mode),
-        INTERNAL_CLIENT_ID,
-        Trace::InternalAction(InternalAction::Startup),
-        true,
-    )
-    .await?;
+    outcome.wb_mut().set_persistent_storage(persistent_storage);
+    outcome
+        .wb_mut()
+        .internal_set(
+            topic!(SYSTEM_TOPIC_ROOT, SYSTEM_TOPIC_STORE, SYSTEM_TOPIC_MODE),
+            json!(config.persistence_mode),
+            INTERNAL_CLIENT_ID,
+            Trace::InternalAction(InternalAction::Startup),
+            true,
+        )
+        .await?;
 
     if restore {
         unlock_persistence();
     }
 
-    Ok(wb)
+    Ok(outcome)
 }
 
 async fn get_storage_instance(

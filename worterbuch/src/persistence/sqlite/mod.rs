@@ -55,7 +55,7 @@ const FLUSH_INTERVAL: Duration = Duration::from_millis(10);
 enum StoreAction {
     UpdateLastWill(ClientId, Option<LastWill>, oneshot::Sender<()>),
     UpdateGraveGoods(ClientId, Option<GraveGoods>, oneshot::Sender<()>),
-    Load(oneshot::Sender<Worterbuch>),
+    Load(oneshot::Sender<PersistenceResult<Worterbuch>>),
     Flush(oneshot::Sender<()>),
     UpdateTimestamp,
 }
@@ -104,7 +104,10 @@ impl PersistentSQLiteStore {
         let path = PathBuf::from(&config.data_dir).join("worterbuch.sqlite.db");
         let timestamp_file_path = PathBuf::from(&config.data_dir).join(TIMESTAMP_FILE_NAME);
 
-        info!("Using sqlite persistence with data dir {}", path.display());
+        info!(
+            "Using sqlite persistence with persistence file {}",
+            path.display()
+        );
 
         tokio::fs::create_dir_all(&config.data_dir).await?;
 
@@ -193,7 +196,7 @@ impl PersistentStorage for PersistentSQLiteStore {
         let (tx, rx) = oneshot::channel();
         let _ = self.tx.send(StoreAction::Load(tx)).await;
 
-        Ok(rx.await?)
+        rx.await?
     }
 
     async fn clear(&self) -> PersistenceResult<()> {
@@ -258,7 +261,10 @@ async fn run_loop(
                         update_timestamp = true;
                         update_grave_goods(&mut db, client_id, grave_goods, tx)
                     }
-                    StoreAction::Load(tx) => load(&mut db, config.clone(), tx),
+                    StoreAction::Load(tx) => {
+                        let _ = tx.send(load(&mut db, config.clone()));
+                        Ok(())
+                    },
                     StoreAction::Flush(tx) => {
                         let _ = tx.send(());
                         Ok(())
@@ -347,11 +353,7 @@ fn update_grave_goods(
     Ok(())
 }
 
-fn load(
-    db: &mut SqliTrie,
-    config: Config,
-    tx: oneshot::Sender<Worterbuch>,
-) -> PersistenceResult<()> {
+fn load(db: &mut SqliTrie, config: Config) -> PersistenceResult<Worterbuch> {
     info!("Loading data from SQLite …");
 
     let mut store = Store::default();
@@ -363,8 +365,7 @@ fn load(
 
     store.count_entries();
     info!("Data load complete.");
-    let _ = tx.send(Worterbuch::with_store(store, config.to_owned()));
-    Ok(())
+    Ok(Worterbuch::with_store(store, config.to_owned()))
 }
 
 /// Loads the store from an SQLite file without modifying it and also returns all keys in load

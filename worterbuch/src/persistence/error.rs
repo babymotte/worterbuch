@@ -17,7 +17,7 @@
  *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-use crate::{PersistenceMode, store::StoreError};
+use crate::{PersistenceMode, store::StoreError, worterbuch::Worterbuch};
 use miette::Diagnostic;
 #[cfg(feature = "redb")]
 use redb::{
@@ -74,6 +74,28 @@ pub enum PersistenceError {
     NoLicense(PersistenceMode),
     #[error("persistence mode {0:?} is disabled by feature flag")]
     PersistenceModeNotEnabled(PersistenceMode),
+    #[error("persistence file could not be loaded")]
+    Corrupted(#[source] Box<PersistenceError>),
 }
 
 pub type PersistenceResult<T> = Result<T, PersistenceError>;
+
+/// The outcome of trying to restore Wörterbuch from persistence
+pub enum RestoreOutcome {
+    /// This indicates that Wörterbuch has been successfully restored from persistence
+    Restored(Worterbuch),
+    /// This indicates that no persistence file was present and a fresh instance has been created instead
+    Disabled(Worterbuch),
+    /// This indicates that the persistence file could not be loaded and an empty instance was created as a fallback
+    Fallback(Worterbuch, PersistenceError),
+}
+
+impl RestoreOutcome {
+    pub fn wb_mut(&mut self) -> &mut Worterbuch {
+        match self {
+            RestoreOutcome::Restored(worterbuch) => worterbuch,
+            RestoreOutcome::Disabled(worterbuch) => worterbuch,
+            RestoreOutcome::Fallback(worterbuch, ..) => worterbuch,
+        }
+    }
+}

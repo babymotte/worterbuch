@@ -74,7 +74,10 @@ impl PersistentTursoStore {
         let path = PathBuf::from(&config.data_dir).join("worterbuch.turso.db");
         let timestamp_file_path = PathBuf::from(&config.data_dir).join(TIMESTAMP_FILE_NAME);
 
-        info!("Using turso persistence with data dir {}", path.display());
+        info!(
+            "Using turso persistence with persistence file {}",
+            path.display()
+        );
 
         fs::create_dir_all(&config.data_dir).await?;
 

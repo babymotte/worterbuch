@@ -49,6 +49,7 @@ use core::fmt;
 use crate::{
     cluster::{follower, leader, proxy, standalone},
     error::WorterbuchAppResult,
+    persistence::error::{PersistenceError, RestoreOutcome},
     server::common::CloneableWbApi,
     stats::track_stats,
     worterbuch::Worterbuch,
@@ -58,7 +59,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tosub::Subsystem;
 use totils::CancelOn;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use worterbuch_common::{
     INTERNAL_CLIENT_ID, Protocol, WorterbuchVersion,
     mdns::MdnsRegistry,
@@ -142,8 +143,23 @@ async fn do_run_worterbuch(
 
     wb_api_created(&api, tx, "client/internal");
 
-    let mut worterbuch =
+    let restore_outcome =
         persistence::restore(&subsys, config.clone(), api.named("worterbuch-core")).await?;
+
+    let mut worterbuch = match restore_outcome {
+        RestoreOutcome::Restored(worterbuch) => worterbuch,
+        RestoreOutcome::Disabled(worterbuch) => worterbuch,
+        RestoreOutcome::Fallback(worterbuch, err) => match config.role {
+            ClusterRole::Follower { .. } | ClusterRole::Proxy { .. } | ClusterRole::Standalone => {
+                warn!("Could not restore worterbuch from persistence: {err}");
+                info!("Starting empty instace.");
+                worterbuch
+            }
+            ClusterRole::Leader { .. } => {
+                return Err(PersistenceError::Corrupted(Box::new(err)).into());
+            }
+        },
+    };
 
     worterbuch.update_config_entries().await?;
 
