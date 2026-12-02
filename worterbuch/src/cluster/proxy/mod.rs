@@ -52,11 +52,12 @@ use tracing::{debug, error, info, trace, warn};
 use worterbuch_common::{
     ClientId, INTERNAL_CLIENT_ID, LockLostSender,
     error::WorterbuchResult,
+    parse_msg_blocking,
     protocol::v1::{
         ClientInfo, ClientMessage, InternalAction, KeyValuePairs, SYSTEM_TOPIC_CLUSTER,
         SYSTEM_TOPIC_LEADER, SYSTEM_TOPIC_MODE, SYSTEM_TOPIC_ROOT, Trace, TransactionId, Value,
     },
-    receive_lines, receive_msg,
+    receive_line, receive_lines, receive_msg,
     socket::{TcpSocketConfig, connect_to_tcp_server_socket},
     topic, write_line_and_flush,
 };
@@ -566,8 +567,25 @@ impl Proxy {
                             }));
                         }
                 },
-                recv = receive_msg(lines, timeout) => {
+                // only receive the raw line here, since that is cancel safe; parsing happens below,
+                // outside the select, so a stdin event cannot make us lose the sync message
+                recv = receive_line(lines, timeout) => {
                     debug!("Received leader message");
+                    let recv = match recv {
+                        // the initial sync message contains the whole store and may take a long
+                        // time to parse, so we don't want to do that on the async runtime
+                        Ok(Some(json)) => select! {
+                            biased;
+                            _ = self.subsys.shutdown_requested() => {
+                                warn!("Shutdown requested before initial sync completed.");
+                                trace!(exit = "sync_with_leader");
+                                return Err(WorterbuchAppError::ClusterError("shut down before initial sync".to_owned()));
+                            },
+                            msg = parse_msg_blocking::<LeaderMessage>(json) => msg.map(Some),
+                        },
+                        Ok(None) => Ok(None),
+                        Err(e) => Err(e),
+                    };
                     match recv {
                         Ok(Some(msg)) => {
                             if let LeaderMessage::Init(state) = msg {

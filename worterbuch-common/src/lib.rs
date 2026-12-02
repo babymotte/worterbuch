@@ -712,6 +712,36 @@ pub async fn receive_msg<T: DeserializeOwned>(
     rx: &mut mpsc::Receiver<io::Result<Option<String>>>,
     timeout: Option<Duration>,
 ) -> ConnectionResult<Option<T>> {
+    match receive_line(rx, timeout).await? {
+        Some(json) => Ok(Some(parse_msg(&json)?)),
+        None => Ok(None),
+    }
+}
+
+/// Like [`receive_msg`], but deserializes the message on tokio's blocking thread pool instead of
+/// on an async worker thread. Use this for messages that may be very large (e.g. the initial state
+/// sync between leader and followers/proxies), since parsing them can take seconds.
+///
+/// Note that this is *not* cancel safe: if the returned future is dropped while the message is
+/// being parsed, the message is lost. If you need to race receiving against other events (e.g. in
+/// a `select!`), race [`receive_line`] (which is cancel safe) and call [`parse_msg_blocking`] on
+/// the result.
+pub async fn receive_msg_blocking<T: DeserializeOwned + Send + 'static>(
+    rx: &mut mpsc::Receiver<io::Result<Option<String>>>,
+    timeout: Option<Duration>,
+) -> ConnectionResult<Option<T>> {
+    match receive_line(rx, timeout).await? {
+        Some(json) => Ok(Some(parse_msg_blocking(json).await?)),
+        None => Ok(None),
+    }
+}
+
+/// Receives the next raw line from `rx` without parsing it. Returns `Ok(None)` if the connection
+/// was closed. This is cancel safe.
+pub async fn receive_line(
+    rx: &mut mpsc::Receiver<io::Result<Option<String>>>,
+    timeout: Option<Duration>,
+) -> ConnectionResult<Option<String>> {
     let read = if let Some(timeout) = timeout {
         tokio::time::timeout(timeout, rx.recv()).await
     } else {
@@ -724,13 +754,7 @@ pub async fn receive_msg<T: DeserializeOwned>(
         }
         Ok(Some(Ok(Some(json)))) => {
             debug!("Received message");
-            trace!(json);
-            let sm = serde_json::from_str(&json);
-            if let Err(e) = &sm {
-                error!("Error deserializing message: {e}");
-                trace!(err=?e, json);
-            }
-            Ok(sm?)
+            Ok(Some(json))
         }
         Ok(Some(Err(e))) => Err(e.into()),
         Err(_) => Err(ConnectionError::Timeout(format!(
@@ -738,6 +762,27 @@ pub async fn receive_msg<T: DeserializeOwned>(
             timeout.expect("must be present")
         ))),
     }
+}
+
+pub fn parse_msg<T: DeserializeOwned>(json: &str) -> ConnectionResult<T> {
+    trace!(json);
+    let sm = serde_json::from_str(json);
+    if let Err(e) = &sm {
+        error!("Error deserializing message: {e}");
+        trace!(err=?e, json);
+    }
+    Ok(sm?)
+}
+
+/// Runs [`parse_msg`] on tokio's blocking thread pool. The JSON string is also dropped there, so
+/// freeing a large message does not block the async runtime either.
+pub async fn parse_msg_blocking<T: DeserializeOwned + Send + 'static>(
+    json: String,
+) -> ConnectionResult<T> {
+    let span = Span::current();
+    tokio::task::spawn_blocking(move || span.in_scope(|| parse_msg(&json)))
+        .await
+        .map_err(|e| ConnectionError::IoError(Box::new(io::Error::other(e))))?
 }
 
 pub async fn write_line_and_flush<F, Fut, T, WR: AsyncWrite + Unpin>(

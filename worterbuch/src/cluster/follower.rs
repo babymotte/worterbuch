@@ -47,7 +47,7 @@ use worterbuch_common::{
         InternalAction, SYSTEM_TOPIC_CLIENTS, SYSTEM_TOPIC_GRAVE_GOODS, SYSTEM_TOPIC_LAST_WILL,
         SYSTEM_TOPIC_MODE, SYSTEM_TOPIC_ROOT, Trace,
     },
-    receive_msg,
+    receive_msg, receive_msg_blocking,
     socket::{TcpSocketConfig, connect_to_tcp_server_socket},
     topic, write_line_and_flush,
 };
@@ -143,7 +143,9 @@ pub(crate) async fn run(
 
     info!("Handshake complete. Waiting for initial sync message …");
 
-    let Some(recv) = receive_msg(&mut line_rx, timeout)
+    // the initial sync message contains the whole store and may take a long time to parse, so
+    // we don't want to do that on the async runtime
+    let Some(recv) = receive_msg_blocking(&mut line_rx, timeout)
         .or_cancel_on_shutdown(subsys)
         .await
     else {
