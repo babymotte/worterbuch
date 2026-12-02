@@ -246,18 +246,22 @@ impl ClientSocket {
         Ok(())
     }
 
+    #[cfg(feature = "tcp")]
     fn tcp(socket: TcpClientSocket) -> ClientSocket {
         ClientSocket::Tcp(Box::new(socket))
     }
 
+    #[cfg(any(feature = "ws", feature = "wasm"))]
     fn ws(socket: WsClientSocket) -> ClientSocket {
         ClientSocket::Ws(Box::new(socket))
     }
 
+    #[cfg(all(target_family = "unix", feature = "unix"))]
     fn unix(socket: UnixClientSocket) -> ClientSocket {
         ClientSocket::Unix(Box::new(socket))
     }
 
+    #[cfg(feature = "quic")]
     fn quic(socket: QuicClientSocket) -> ClientSocket {
         ClientSocket::Quic(Box::new(socket))
     }
