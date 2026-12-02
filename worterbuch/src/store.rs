@@ -356,6 +356,138 @@ impl<V> Node<V> {
     }
 }
 
+/// A subtree together with the path at which it is located in the store. Used to transfer a
+/// store in several chunks (see [`Node::into_chunks`] and [`Node::graft`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Graft<V> {
+    #[serde(rename = "p")]
+    pub path: Vec<RegularKeySegment>,
+    #[serde(rename = "n")]
+    pub node: Node<V>,
+}
+
+impl<V> Node<V> {
+    /// Splits this tree into chunks of grafts. Each chunk contains at most `max_values` values,
+    /// unless `max_values` is 0, which is treated as 1. Subtrees are only split up if they do not
+    /// fit into a single chunk. Grafting all grafts of all chunks onto an empty node (in any
+    /// order) restores the original tree.
+    pub(crate) fn into_chunks(self, max_values: usize) -> Vec<Vec<Graft<V>>> {
+        let mut chunker = Chunker {
+            max_values: max_values.max(1),
+            chunks: Vec::new(),
+            current: Vec::new(),
+            current_values: 0,
+        };
+        chunker.add(Vec::new(), self);
+        chunker.finish()
+    }
+
+    /// Places the graft's node at the graft's path, creating intermediate nodes as needed. If
+    /// there already is a node at that path, the graft's value (if any) replaces its value and the
+    /// graft's children are grafted onto its children recursively.
+    pub(crate) fn graft(&mut self, graft: Graft<V>) {
+        let mut target = self;
+        for segment in graft.path {
+            target = target.get_or_create_child(segment).0;
+        }
+        target.merge(graft.node);
+    }
+
+    fn merge(&mut self, other: Node<V>) {
+        if let Some(value) = other.value {
+            self.value = Some(value);
+        }
+        let Some(children) = other.tree else {
+            return;
+        };
+        if self.is_empty() {
+            // fast path: just move the whole subtree into place
+            self.tree = Some(children);
+            return;
+        }
+        for (key, child) in children {
+            self.get_or_create_child(key).0.merge(child);
+        }
+    }
+
+    /// Counts the values in this subtree, but stops counting as soon as `limit` is exceeded, so
+    /// the result is at most `limit + 1`.
+    fn count_values_up_to(&self, limit: usize) -> usize {
+        let mut count = usize::from(self.value.is_some());
+        if let Some(tree) = &self.tree {
+            for child in tree.values() {
+                if count > limit {
+                    break;
+                }
+                count += child.count_values_up_to(limit - count);
+            }
+        }
+        count
+    }
+}
+
+struct Chunker<V> {
+    max_values: usize,
+    chunks: Vec<Vec<Graft<V>>>,
+    current: Vec<Graft<V>>,
+    current_values: usize,
+}
+
+impl<V> Chunker<V> {
+    fn add(&mut self, path: Vec<RegularKeySegment>, mut node: Node<V>) {
+        let values = node.count_values_up_to(self.max_values);
+        if values == 0 {
+            return;
+        }
+
+        if values <= self.max_values {
+            // the subtree fits into a single chunk, start a new one if the current one is too full
+            if self.current_values + values > self.max_values {
+                self.flush();
+            }
+            self.push(Graft { path, node }, values);
+            return;
+        }
+
+        // the subtree is too large for a single chunk, so split it up
+        let children = node.tree.take();
+        if node.value.is_some() {
+            if self.current_values + 1 > self.max_values {
+                self.flush();
+            }
+            self.push(
+                Graft {
+                    path: path.clone(),
+                    node,
+                },
+                1,
+            );
+        }
+        for (key, child) in children.into_iter().flatten() {
+            let mut child_path = path.clone();
+            child_path.push(key);
+            self.add(child_path, child);
+        }
+    }
+
+    fn push(&mut self, graft: Graft<V>, values: usize) {
+        self.current.push(graft);
+        self.current_values += values;
+    }
+
+    fn flush(&mut self) {
+        if !self.current.is_empty() {
+            self.chunks.push(mem::take(&mut self.current));
+            self.current_values = 0;
+        }
+    }
+
+    fn finish(mut self) -> Vec<Vec<Graft<V>>> {
+        self.flush();
+        self.chunks
+    }
+}
+
 impl<V: Clone + PartialEq> Node<V> {
     fn diff(&self, data: &Node<V>) -> StoreDiff<V> {
         let mut diff = StoreDiff::<V>::default();
@@ -1390,6 +1522,86 @@ mod test {
 
     fn reg_key_segs(key: &str) -> Box<[RegularKeySegment]> {
         parse_segments(key).unwrap().into()
+    }
+
+    fn chunking_test_tree() -> StoreNode {
+        let mut data = HashMap::new();
+        for i in 0..20 {
+            data.insert(format!("a/{i}"), json!(i));
+            data.insert(format!("a/{i}/x"), json!({"nested": [i, null]}));
+            data.insert(format!("b/{i}/c/d"), Value::Null);
+        }
+        data.insert("a".to_owned(), json!("value on inner node"));
+        data.insert("$SYS/clients/1234/address".to_owned(), json!("127.0.0.1"));
+        data.insert("$SYS/locks/x".to_owned(), json!("1234"));
+        data.insert("single".to_owned(), json!(true));
+        let mut tree = dummy_state_store(&data).store;
+        // also cover CAS values
+        tree.graft(Graft {
+            path: vec!["cas".to_owned(), "key".to_owned()],
+            node: Node {
+                value: Some(ValueEntry::Cas(json!("protected"), 7)),
+                tree: None,
+            },
+        });
+        tree
+    }
+
+    fn reassemble(chunks: Vec<Vec<Graft<ValueEntry>>>, reverse: bool) -> StoreNode {
+        let mut grafts: Vec<_> = chunks.into_iter().flatten().collect();
+        if reverse {
+            grafts.reverse();
+        }
+        let mut tree = StoreNode::default();
+        for graft in grafts {
+            tree.graft(graft);
+        }
+        tree
+    }
+
+    #[test]
+    fn chunked_tree_can_be_reassembled() {
+        let tree = chunking_test_tree();
+        let total = Store::ncount_values(&tree);
+        assert_eq!(total, 65);
+
+        for max_values in [0, 1, 2, 3, 7, 20, 64, 65, 66, 1000] {
+            let chunks = tree.clone().into_chunks(max_values);
+
+            for chunk in &chunks {
+                assert!(!chunk.is_empty(), "max_values={max_values}");
+                let values: usize = chunk.iter().map(|g| Store::ncount_values(&g.node)).sum();
+                assert!(values >= 1, "max_values={max_values}");
+                assert!(values <= max_values.max(1), "max_values={max_values}");
+            }
+            if max_values >= total {
+                assert_eq!(chunks.len(), 1, "max_values={max_values}");
+            }
+
+            // also make sure chunks survive serialization
+            let json = serde_json::to_string(&chunks).unwrap();
+            let chunks: Vec<Vec<Graft<ValueEntry>>> = serde_json::from_str(&json).unwrap();
+
+            assert_eq!(
+                reassemble(chunks.clone(), false),
+                tree,
+                "max_values={max_values}"
+            );
+            assert_eq!(reassemble(chunks, true), tree, "max_values={max_values}");
+        }
+    }
+
+    #[test]
+    fn chunking_empty_tree_yields_no_chunks() {
+        assert!(StoreNode::default().into_chunks(10).is_empty());
+    }
+
+    #[test]
+    fn count_values_up_to_stops_early() {
+        let tree = chunking_test_tree();
+        assert_eq!(tree.count_values_up_to(1000), 65);
+        assert!(tree.count_values_up_to(10) <= 11);
+        assert!(tree.count_values_up_to(10) > 10);
     }
 
     fn key_segs(key: &str) -> Vec<KeySegment> {

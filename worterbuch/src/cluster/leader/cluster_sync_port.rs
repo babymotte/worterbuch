@@ -46,6 +46,7 @@ use tokio::{
         tcp::{OwnedReadHalf, OwnedWriteHalf},
     },
     sync::{mpsc, oneshot},
+    task::spawn_blocking,
 };
 use tosub::Subsystem;
 use totils::while_select;
@@ -555,20 +556,34 @@ impl SyncClientHandler {
         state: StateSync,
     ) -> miette::Result<()> {
         trace!(enter = "send_initial_state");
-        write_line_and_flush(
-            || subsys.shutdown_requested(),
-            LeaderMessage::Init(state),
-            tcp_stream,
-            config.send_timeout,
-        )
-        .await
-        .into_diagnostic()
-        .wrap_err_with(|| {
-            format!(
-                "could not send current state to follower/proxy {}",
-                follower
+        let chunk_size = config.initial_sync_chunk_size;
+        // splitting up a large store takes a while, so don't do it on the async runtime
+        let messages = spawn_blocking(move || state.into_messages(chunk_size))
+            .await
+            .into_diagnostic()
+            .wrap_err("failed to split up state for initial sync")?;
+        let total = messages.len();
+        info!(
+            "Sending current state to follower/proxy {follower} in {} chunk(s) …",
+            total.saturating_sub(2)
+        );
+        for (i, msg) in messages.into_iter().enumerate() {
+            write_line_and_flush(
+                || subsys.shutdown_requested(),
+                msg,
+                tcp_stream,
+                config.send_timeout,
             )
-        })?;
+            .await
+            .into_diagnostic()
+            .wrap_err_with(|| {
+                format!(
+                    "could not send current state to follower/proxy {follower} (message {}/{total})",
+                    i + 1
+                )
+            })?;
+        }
+        info!("Current state sent to follower/proxy {follower}.");
         trace!(exit = "send_initial_state");
         Ok(())
     }

@@ -23,7 +23,7 @@ use crate::{
         Mode,
         protocol::{
             ClientWriteCommand, ClusterStateChange, FollowerHandshake, Handshake, LeaderMessage,
-            LeaderWelcome, ProxyMessage, StateSync,
+            LeaderWelcome, ProxyMessage, StateSync, StateSyncAssembler,
         },
         shutdown,
     },
@@ -143,50 +143,55 @@ pub(crate) async fn run(
 
     info!("Handshake complete. Waiting for initial sync message …");
 
-    // the initial sync message contains the whole store and may take a long time to parse, so
-    // we don't want to do that on the async runtime
-    let Some(recv) = receive_msg_blocking(&mut line_rx, timeout)
-        .or_cancel_on_shutdown(subsys)
-        .await
-    else {
-        warn!("Shutdown requested before initial sync completed.");
-        return Err(WorterbuchAppError::ClusterError(
-            "shut down before initial sync".to_owned(),
-        ));
-    };
+    let mut assembler = StateSyncAssembler::default();
+    let state = loop {
+        // initial sync chunks may be large and take a while to parse, so we don't want to do
+        // that on the async runtime
+        let Some(recv) = receive_msg_blocking(&mut line_rx, timeout)
+            .or_cancel_on_shutdown(subsys)
+            .await
+        else {
+            warn!("Shutdown requested before initial sync completed.");
+            return Err(WorterbuchAppError::ClusterError(
+                "shut down before initial sync".to_owned(),
+            ));
+        };
 
-    debug!("Received leader message");
-    match recv {
-        Ok(Some(msg)) => {
-            if let LeaderMessage::Init(state) = msg {
-                debug!("Received initial sync message from leader: {state:?}");
-                initial_sync(state, &mut worterbuch)
-                    .await
-                    .into_wb_app_result()
-                    .wrap("failed to perform initial sync")?;
-                persistence_interval.reset();
-                worterbuch
-                    .flush()
-                    .await
-                    .into_wb_app_result()
-                    .wrap("failed to flush worterbuch")?;
-            } else {
+        debug!("Received leader message");
+        match recv {
+            Ok(Some(msg)) => match assembler.process(msg) {
+                Ok(Some(state)) => break state,
+                Ok(None) => continue,
+                Err(e) => return Err(WorterbuchAppError::ClusterError(e)),
+            },
+            Ok(None) => {
+                return Err(WorterbuchAppError::ClusterError(
+                    "connection to leader closed before initial sync".to_owned(),
+                ));
+            }
+            Err(e) => {
                 return Err(WorterbuchAppError::ClusterError(format!(
-                    "Expected initial sync, but it got: {msg:?}"
+                    "error receiving initial sync message from leader: {e}"
                 )));
             }
         }
-        Ok(None) => {
-            return Err(WorterbuchAppError::ClusterError(
-                "connection to leader closed before initial sync".to_owned(),
-            ));
-        }
-        Err(e) => {
-            return Err(WorterbuchAppError::ClusterError(format!(
-                "error receiving initial sync message from leader: {e}"
-            )));
-        }
-    }
+    };
+
+    info!(
+        "Received initial sync from leader in {} chunk(s).",
+        assembler.chunks()
+    );
+    trace!(?state);
+    initial_sync(state, &mut worterbuch)
+        .await
+        .into_wb_app_result()
+        .wrap("failed to perform initial sync")?;
+    persistence_interval.reset();
+    worterbuch
+        .flush()
+        .await
+        .into_wb_app_result()
+        .wrap("failed to flush worterbuch")?;
     info!("Successfully synced with leader.");
 
     while_select! {
@@ -446,7 +451,7 @@ async fn process_leader_message(
                 "already received welcome message".to_owned(),
             ));
         }
-        LeaderMessage::Init(_) => {
+        LeaderMessage::InitStart(_) | LeaderMessage::InitChunk(_) | LeaderMessage::InitEnd => {
             return Err(crate::error::WorterbuchAppError::ClusterError(
                 "already synced".to_owned(),
             ));

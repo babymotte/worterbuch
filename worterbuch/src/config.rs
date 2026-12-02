@@ -186,7 +186,11 @@ pub struct Config {
     pub exit_on_stdin_close: bool,
     #[cfg(feature = "commercial")]
     pub license_file: Option<PathBuf>,
+    /// Maximum time to wait for the next message of the initial sync from the leader.
     pub initial_sync_timeout: Duration,
+    /// Maximum number of values the leader sends to a follower/proxy in a single message during
+    /// the initial sync.
+    pub initial_sync_chunk_size: usize,
     pub log_targets_reload_interval: Option<Duration>,
     pub enable_mdns: bool,
 }
@@ -424,6 +428,11 @@ impl Config {
             self.initial_sync_timeout = Duration::from_secs(secs);
         }
 
+        if let Ok(val) = env::var(prefix.to_owned() + "_INITIAL_SYNC_CHUNK_SIZE") {
+            let size = val.parse::<usize>().to_interval()?.max(1);
+            self.initial_sync_chunk_size = size;
+        }
+
         #[cfg(feature = "tokio-console")]
         if let Ok(val) = env::var(prefix.to_owned() + "_TOKIO_CONSOLE_PORT") {
             let port = val.parse().to_port()?;
@@ -498,6 +507,7 @@ impl Config {
             #[cfg(feature = "commercial")]
             license_file: None,
             initial_sync_timeout: Duration::from_secs(10),
+            initial_sync_chunk_size: 10_000,
             log_targets_reload_interval: None,
             enable_mdns: false,
         };

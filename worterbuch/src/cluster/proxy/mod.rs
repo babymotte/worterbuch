@@ -25,7 +25,7 @@ use crate::{
         LeaderState, Mode,
         protocol::{
             Connected, Handshake, LeaderMessage, LeaderWelcome, ProxyHandshake, ProxyId,
-            ProxyMessage, locks::Locks,
+            ProxyMessage, StateSyncAssembler, locks::Locks,
         },
         proxy::connection::{LeaderConnection, PendingRequest},
         shutdown,
@@ -545,6 +545,7 @@ impl Proxy {
             )
             .await?;
         let mut persistence_interval = self.config.persistence_interval();
+        let mut assembler = StateSyncAssembler::default();
         loop {
             select! {
                 biased;
@@ -572,8 +573,8 @@ impl Proxy {
                 recv = receive_line(lines, timeout) => {
                     debug!("Received leader message");
                     let recv = match recv {
-                        // the initial sync message contains the whole store and may take a long
-                        // time to parse, so we don't want to do that on the async runtime
+                        // initial sync chunks may be large and take a while to parse, so we don't
+                        // want to do that on the async runtime
                         Ok(Some(json)) => select! {
                             biased;
                             _ = self.subsys.shutdown_requested() => {
@@ -587,23 +588,24 @@ impl Proxy {
                         Err(e) => Err(e),
                     };
                     match recv {
-                        Ok(Some(msg)) => {
-                            if let LeaderMessage::Init(state) = msg {
-                                debug!("Received initial sync message from leader");
+                        Ok(Some(msg)) => match assembler.process(msg) {
+                            Ok(Some(state)) => {
+                                info!("Received initial sync from leader in {} chunk(s).", assembler.chunks());
                                 trace!(?state);
                                 self.initial_sync(state.store).await?;
                                 persistence_interval.reset();
                                 self.worterbuch.flush().await?;
                                 break;
-                            } else {
-                                warn!("Expected initial sync message from leader, but got something different");
-                                trace!(?msg);
+                            },
+                            Ok(None) => continue,
+                            Err(e) => {
+                                warn!("{e}");
                                 trace!(exit = "sync_with_leader");
                                 return Ok(Err(RunResult {
                                     leader_addresses_updated: false,
                                     initial_connection_successful: false,
                                 }));
-                            }
+                            },
                         },
                         Ok(None) => {
                             warn!("Leader closed connection before sending initial sync message.");

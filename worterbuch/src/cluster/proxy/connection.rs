@@ -219,7 +219,7 @@ impl<'a> LeaderConnection<'a> {
                 trace!(exit = "process_leader_message");
                 bail!("already received welcome message");
             }
-            LeaderMessage::Init(_) => {
+            LeaderMessage::InitStart(_) | LeaderMessage::InitChunk(_) | LeaderMessage::InitEnd => {
                 trace!(exit = "process_leader_message");
                 bail!("already synced");
             }

@@ -203,7 +203,10 @@ async fn perform_handshake(
         dummy_state_store(&lock)
     };
 
-    send(subsys, LeaderMessage::Init(state), tx).await?;
+    // use a tiny chunk size so the tests exercise syncs that consist of multiple chunks
+    for msg in state.into_messages(2) {
+        send(subsys, msg, tx).await?;
+    }
 
     Ok(handshake)
 }
