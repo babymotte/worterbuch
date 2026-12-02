@@ -231,6 +231,9 @@ async fn process_line(
         ProxyMessage::Handshake(_) => {
             bail!("received handshake after initial handshake");
         }
+        ProxyMessage::InitAck => {
+            info!("Proxy acknowledged initial sync");
+        }
         ProxyMessage::Connected(Connected { client_info, .. }) => {
             info!("Client {} connected", client_info.client_id);
         }

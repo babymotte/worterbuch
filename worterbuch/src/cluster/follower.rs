@@ -199,6 +199,17 @@ pub(crate) async fn run(
         .wrap("failed to flush worterbuch")?;
     info!("Successfully synced with leader.");
 
+    // the leader only starts forwarding changes once we tell it we are ready for them
+    if follower_request_tx
+        .send(ProxyMessage::InitAck)
+        .await
+        .is_err()
+    {
+        return Err(WorterbuchAppError::ClusterError(
+            "could not acknowledge initial sync, connection to leader closed".to_owned(),
+        ));
+    }
+
     while_select! {
         biased;
         _ = subsys.shutdown_requested() => break,

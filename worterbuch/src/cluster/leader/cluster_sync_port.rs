@@ -45,8 +45,10 @@ use tokio::{
         TcpListener, TcpStream,
         tcp::{OwnedReadHalf, OwnedWriteHalf},
     },
+    select,
     sync::{mpsc, oneshot},
     task::spawn_blocking,
+    time::Instant,
 };
 use tosub::Subsystem;
 use totils::while_select;
@@ -300,6 +302,12 @@ impl SyncClientHandler {
         )
         .await?;
 
+        // changes are only forwarded once the follower/proxy has actually applied the initial
+        // sync, since it may still be busy with that long after we sent the last chunk
+        let early_messages = self
+            .wait_for_sync_ack(proxy_server.subsys, &mut proxy_messages)
+            .await?;
+
         let follower_addr = self.follower_addr;
         let config = self.config.clone();
 
@@ -324,6 +332,17 @@ impl SyncClientHandler {
                 }
             },
         );
+
+        for line in early_messages {
+            if proxy_server
+                .process_proxy_message(Ok(Some(line)), self.follower_addr)
+                .await
+                .wrap_err("error processing proxy message")?
+                .is_break()
+            {
+                return Ok(());
+            }
+        }
 
         while_select! {
             _ = proxy_server.subsys.shutdown_requested() => break,
@@ -586,6 +605,61 @@ impl SyncClientHandler {
         info!("Current state sent to follower/proxy {follower}.");
         trace!(exit = "send_initial_state");
         Ok(())
+    }
+
+    /// Waits until the follower/proxy acknowledges that it has applied the initial sync. Any
+    /// other messages received in the meantime are returned, so they can be processed afterwards.
+    async fn wait_for_sync_ack(
+        &self,
+        subsys: &Subsystem,
+        proxy_messages: &mut Lines<BufReader<OwnedReadHalf>>,
+    ) -> miette::Result<Vec<String>> {
+        let follower = self.follower_addr;
+        let timeout = self.config.initial_sync_ack_timeout;
+        info!("Waiting for follower/proxy {follower} to apply the initial sync …");
+        let start = Instant::now();
+        let mut early_messages = Vec::new();
+
+        let wait = async {
+            loop {
+                let line = proxy_messages
+                    .next_line()
+                    .await
+                    .into_diagnostic()
+                    .wrap_err_with(|| {
+                        format!("error receiving initial sync ack from follower/proxy {follower}")
+                    })?;
+                let Some(line) = line else {
+                    bail!(
+                        "follower/proxy {follower} closed the connection before acknowledging the initial sync"
+                    );
+                };
+                match serde_json::from_str::<ProxyMessage>(&line) {
+                    Ok(ProxyMessage::InitAck) => return Ok(()),
+                    // anything else (including invalid messages) is processed (or rejected) as
+                    // usual once the sync is complete
+                    _ => early_messages.push(line),
+                }
+            }
+        };
+
+        select! {
+            _ = subsys.shutdown_requested() => {
+                bail!("shut down before follower/proxy {follower} acknowledged the initial sync");
+            },
+            res = tokio::time::timeout(timeout, wait) => match res {
+                Ok(res) => res?,
+                Err(_) => {
+                    bail!("follower/proxy {follower} did not acknowledge the initial sync within {timeout:?}");
+                },
+            },
+        }
+
+        info!(
+            "Follower/proxy {follower} applied the initial sync {:?} after it was sent.",
+            start.elapsed()
+        );
+        Ok(early_messages)
     }
 
     fn requires_authentication(&self) -> bool {

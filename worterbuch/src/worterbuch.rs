@@ -24,7 +24,7 @@ use crate::{
     cluster::protocol::{ClientWriteCommand, ClusterStateChange, locks::Locks},
     config::Config,
     error::WorterbuchAppResult,
-    persistence::{PersistentStorageImpl, error::PersistenceResult},
+    persistence::{PersistentStorageImpl, error::PersistenceResult, is_persistence_locked},
     server::common::{UpdatedLocks, protocol::ServerMessageBroadcaster},
     store::{Graft, PersistedStore, Store, StoreDiff, StoreNode},
     subscribers::{EventSender, LsSubscriber, Subscriber, Subscribers},
@@ -1975,6 +1975,23 @@ impl Worterbuch {
             .get(&client_id)
             .and_then(|keys| keys.get(&transaction_id))
             .map(ToOwned::to_owned)
+    }
+
+    /// Prepares the initial sync with the leader.
+    ///
+    /// Followers and proxies do not restore their store from persistence on startup, so on the
+    /// first sync after startup (while persistence is still locked) whatever is persisted from a
+    /// previous run is outdated and gets cleared. Since the in-memory store is empty at that
+    /// point, all synced values are then written to persistence by [`Self::apply_sync_chunk`].
+    /// On later syncs (e.g. after re-connecting to a leader) persistence matches the in-memory
+    /// store, so only the actual changes need to be written.
+    pub(crate) async fn begin_sync(&mut self) -> WorterbuchResult<()> {
+        if is_persistence_locked() {
+            self.persistent_storage.clear().await.map_err(|e| {
+                WorterbuchError::IoError(io::Error::other(e), "Failed to clear storage".to_owned())
+            })?;
+        }
+        Ok(())
     }
 
     /// Applies one chunk of the initial sync received from the leader (see

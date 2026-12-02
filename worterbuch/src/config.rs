@@ -191,6 +191,9 @@ pub struct Config {
     /// Maximum number of values the leader sends to a follower/proxy in a single message during
     /// the initial sync.
     pub initial_sync_chunk_size: usize,
+    /// Maximum time the leader waits for a follower/proxy to acknowledge that it has applied the
+    /// initial sync. Changes are only forwarded to the follower/proxy once it has done so.
+    pub initial_sync_ack_timeout: Duration,
     pub log_targets_reload_interval: Option<Duration>,
     pub enable_mdns: bool,
 }
@@ -433,6 +436,11 @@ impl Config {
             self.initial_sync_chunk_size = size;
         }
 
+        if let Ok(val) = env::var(prefix.to_owned() + "_INITIAL_SYNC_ACK_TIMEOUT") {
+            let secs = val.parse().to_interval()?;
+            self.initial_sync_ack_timeout = Duration::from_secs(secs);
+        }
+
         #[cfg(feature = "tokio-console")]
         if let Ok(val) = env::var(prefix.to_owned() + "_TOKIO_CONSOLE_PORT") {
             let port = val.parse().to_port()?;
@@ -508,6 +516,7 @@ impl Config {
             license_file: None,
             initial_sync_timeout: Duration::from_secs(10),
             initial_sync_chunk_size: 10_000,
+            initial_sync_ack_timeout: Duration::from_secs(60),
             log_targets_reload_interval: None,
             enable_mdns: false,
         };

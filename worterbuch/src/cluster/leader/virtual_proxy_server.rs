@@ -154,6 +154,9 @@ impl<'a> VirtualProxyServer<'a> {
             ProxyMessage::Handshake(_) => {
                 bail!("received handshake message from proxy after initial handshake");
             }
+            ProxyMessage::InitAck => {
+                bail!("received initial sync ack from proxy after initial sync");
+            }
             ProxyMessage::Connected(Connected { mut client_info }) => {
                 let client_id = client_info.client_id;
                 let client_name = client_info.client_name.take();

@@ -390,6 +390,9 @@ impl Proxy {
             return Ok(Err(result));
         }
 
+        // the leader only starts forwarding changes once we tell it we are ready for them
+        proxy_request_tx.send(ProxyMessage::InitAck).await?;
+
         self.worterbuch
             .internal_set(
                 topic!(SYSTEM_TOPIC_ROOT, SYSTEM_TOPIC_CLUSTER, SYSTEM_TOPIC_LEADER),

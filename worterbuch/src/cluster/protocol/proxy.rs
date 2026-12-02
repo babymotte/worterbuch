@@ -30,6 +30,9 @@ pub type ProxyId = uuid::Uuid;
 #[serde(rename_all = "camelCase")]
 pub enum ProxyMessage {
     Handshake(Handshake),
+    /// Sent by a follower/proxy once it has received and applied the complete initial sync. The
+    /// leader only starts forwarding changes after receiving this.
+    InitAck,
     Connected(Connected),
     Disconnected(Disconnected),
     Request(Request),

@@ -92,9 +92,6 @@ pub trait PersistentStorage {
 
     async fn load(&self, config: &Config) -> PersistenceResult<Worterbuch>;
 
-    // currently unused, since followers/proxies apply the initial sync from the leader
-    // incrementally instead of clearing and re-writing the whole store
-    #[allow(dead_code)]
     async fn clear(&self) -> PersistenceResult<()>;
 }
 
@@ -287,6 +284,19 @@ impl PersistentStorageImpl {
         match res {
             Ok(it) => RestoreOutcome::Restored(it),
             Err(e) => RestoreOutcome::Fallback(Worterbuch::with_config(config), e),
+        }
+    }
+
+    pub async fn clear(&self) -> PersistenceResult<()> {
+        match self {
+            PersistentStorageImpl::Json(s) => s.clear().await,
+            #[cfg(feature = "redb")]
+            PersistentStorageImpl::ReDB(s) => s.clear().await,
+            #[cfg(feature = "sqlite")]
+            PersistentStorageImpl::SQLite(s) => s.clear().await,
+            #[cfg(feature = "turso")]
+            PersistentStorageImpl::Turso(s) => s.clear().await,
+            PersistentStorageImpl::Noop => Ok(()),
         }
     }
 

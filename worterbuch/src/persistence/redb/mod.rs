@@ -50,7 +50,6 @@ enum StoreAction {
     UpdateGraveGoods(ClientId, Option<GraveGoods>, oneshot::Sender<()>),
     Delete(Key),
     Flush(oneshot::Sender<()>),
-    #[allow(dead_code)] // see PersistentStorage::clear
     Clear,
     Load(oneshot::Sender<Worterbuch>),
     UpdateTimestamp,

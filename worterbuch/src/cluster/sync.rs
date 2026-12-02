@@ -82,6 +82,7 @@ impl IncrementalSync {
     ) -> Result<Option<InitStart>, SyncError> {
         match (msg, &self.start) {
             (LeaderMessage::InitStart(start), None) => {
+                worterbuch.begin_sync().await?;
                 self.start = Some(start);
                 Ok(None)
             }
