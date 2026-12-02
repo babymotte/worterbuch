@@ -189,14 +189,14 @@ pub(crate) enum Command {
 
 enum ClientSocket {
     #[cfg(feature = "tcp")]
-    Tcp(TcpClientSocket),
+    Tcp(Box<TcpClientSocket>),
     #[cfg(any(feature = "ws", feature = "wasm"))]
-    Ws(WsClientSocket),
+    Ws(Box<WsClientSocket>),
     #[cfg(all(target_family = "unix", feature = "unix"))]
-    Unix(UnixClientSocket),
+    Unix(Box<UnixClientSocket>),
     #[cfg(feature = "quic")]
-    Quic(QuicClientSocket),
-    Local(LocalClientSocket),
+    Quic(Box<QuicClientSocket>),
+    Local(Box<LocalClientSocket>),
 }
 
 impl ClientSocket {
@@ -234,16 +234,36 @@ impl ClientSocket {
     pub async fn close(self) -> ConnectionResult<()> {
         match self {
             #[cfg(feature = "tcp")]
-            ClientSocket::Tcp(tcp_client_socket) => tcp_client_socket.close().await?,
+            ClientSocket::Tcp(socket) => socket.close().await?,
             #[cfg(any(feature = "ws", feature = "wasm"))]
-            ClientSocket::Ws(ws_client_socket) => ws_client_socket.close().await?,
+            ClientSocket::Ws(socket) => socket.close().await?,
             #[cfg(all(target_family = "unix", feature = "unix"))]
-            ClientSocket::Unix(unix_client_socket) => unix_client_socket.close().await?,
+            ClientSocket::Unix(socket) => socket.close().await?,
             #[cfg(feature = "quic")]
-            ClientSocket::Quic(quic_client_socket) => quic_client_socket.close().await?,
-            ClientSocket::Local(unix_client_socket) => unix_client_socket.close().await?,
+            ClientSocket::Quic(socket) => socket.close().await?,
+            ClientSocket::Local(socket) => socket.close().await?,
         }
         Ok(())
+    }
+
+    fn tcp(socket: TcpClientSocket) -> ClientSocket {
+        ClientSocket::Tcp(Box::new(socket))
+    }
+
+    fn ws(socket: WsClientSocket) -> ClientSocket {
+        ClientSocket::Ws(Box::new(socket))
+    }
+
+    fn unix(socket: UnixClientSocket) -> ClientSocket {
+        ClientSocket::Unix(Box::new(socket))
+    }
+
+    fn quic(socket: QuicClientSocket) -> ClientSocket {
+        ClientSocket::Quic(Box::new(socket))
+    }
+
+    fn local(socket: LocalClientSocket) -> ClientSocket {
+        ClientSocket::Local(Box::new(socket))
     }
 }
 
@@ -1378,7 +1398,7 @@ pub fn local_client_wrapper(api: impl WbApi + Send + Sync + 'static) -> Worterbu
     LocalClientSocket::spawn_api_forward_loop(api, crx, stx);
 
     let local_socket = LocalClientSocket::new(ctx, srx, disco_rx);
-    let client_socket = ClientSocket::Local(local_socket);
+    let client_socket = ClientSocket::local(local_socket);
     let config = Config::new();
 
     let ct = cancellation_token.clone();
@@ -1621,7 +1641,7 @@ async fn connect_ws(
                     Ok(ServerMessage::Authorized(_)) => {
                         debug!("Authorization accepted.");
                         connected(
-                            ClientSocket::Ws(WsClientSocket::new(websocket)),
+                            ClientSocket::ws(WsClientSocket::new(websocket)),
                             on_disconnect,
                             config,
                             client_id,
@@ -1658,7 +1678,7 @@ async fn connect_ws(
         }
     } else {
         connected(
-            ClientSocket::Ws(WsClientSocket::new(websocket)),
+            ClientSocket::ws(WsClientSocket::new(websocket)),
             on_disconnect,
             config,
             client_id,
@@ -1815,7 +1835,7 @@ async fn connect_tcp(
                         Ok(ServerMessage::Authorized(_)) => {
                             debug!("Authorization accepted.");
                             connected(
-                                ClientSocket::Tcp(
+                                ClientSocket::tcp(
                                     TcpClientSocket::new(
                                         cancellation_token,
                                         tcp_tx,
@@ -1855,7 +1875,7 @@ async fn connect_tcp(
         }
     } else {
         connected(
-            ClientSocket::Tcp(
+            ClientSocket::tcp(
                 TcpClientSocket::new(
                     cancellation_token,
                     tcp_tx,
@@ -2022,7 +2042,7 @@ async fn connect_unix(
                         Ok(ServerMessage::Authorized(_)) => {
                             debug!("Authorization accepted.");
                             connected(
-                                ClientSocket::Unix(
+                                ClientSocket::unix(
                                     UnixClientSocket::new(
                                         cancellation_token,
                                         unix_tx,
@@ -2060,7 +2080,7 @@ async fn connect_unix(
             ))
         }
     } else {
-        let client_socket = ClientSocket::Unix(
+        let client_socket = ClientSocket::unix(
             UnixClientSocket::new(
                 cancellation_token,
                 unix_tx,
@@ -2258,7 +2278,7 @@ async fn connect_quic(
                         Ok(ServerMessage::Authorized(_)) => {
                             debug!("Authorization accepted.");
                             connected(
-                                ClientSocket::Quic(
+                                ClientSocket::quic(
                                     QuicClientSocket::new(
                                         cancellation_token,
                                         connection,
@@ -2299,7 +2319,7 @@ async fn connect_quic(
         }
     } else {
         connected(
-            ClientSocket::Quic(
+            ClientSocket::quic(
                 QuicClientSocket::new(
                     cancellation_token,
                     connection,
