@@ -146,11 +146,57 @@ impl fmt::Display for WorterbuchVersion {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+/// `Deserialize` is implemented manually (see below). The `#[serde(untagged)]` attribute is still
+/// relevant for the derived `Serialize` and `JsonSchema` impls.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub enum ValueEntry {
     Cas(Value, u64),
     #[serde(untagged)]
     Plain(Value),
+}
+
+/// Equivalent to what `#[derive(Deserialize)]` would generate for [`ValueEntry`], but roughly twice
+/// as fast: serde's derived impl for enums with an untagged variant first buffers every value into
+/// an intermediate representation and then deserializes it a second time from that buffer.
+/// Instead, this parses straight into a [`Value`] and then checks whether it has the shape
+/// `{"Cas":[<value>,<u64>]}`.
+impl<'de> Deserialize<'de> for ValueEntry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        Ok(ValueEntry::from_json(value))
+    }
+}
+
+impl ValueEntry {
+    fn from_json(value: Value) -> Self {
+        let is_cas = matches!(
+            &value,
+            Value::Object(map) if map.len() == 1
+                && matches!(
+                    map.get("Cas"),
+                    Some(Value::Array(cas)) if matches!(
+                        cas.as_slice(),
+                        [_, Value::Number(version)] if version.as_u64().is_some()
+                    )
+                )
+        );
+        if !is_cas {
+            return ValueEntry::Plain(value);
+        }
+        // shape was validated above, so these destructurings cannot fail
+        if let Value::Object(mut map) = value
+            && let Some(Value::Array(mut cas)) = map.remove("Cas")
+            && let Some(Value::Number(version)) = cas.pop()
+            && let Some(version) = version.as_u64()
+            && let Some(value) = cas.pop()
+        {
+            return ValueEntry::Cas(value, version);
+        }
+        unreachable!("CAS value shape was validated before")
+    }
 }
 
 impl AsRef<Value> for ValueEntry {
@@ -860,6 +906,74 @@ mod test {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    /// What `#[derive(Deserialize)]` generates for [`ValueEntry`]; the manual impl must match it.
+    #[derive(Debug, Deserialize)]
+    enum DerivedValueEntry {
+        Cas(Value, u64),
+        #[serde(untagged)]
+        Plain(Value),
+    }
+
+    impl From<DerivedValueEntry> for ValueEntry {
+        fn from(value: DerivedValueEntry) -> Self {
+            match value {
+                DerivedValueEntry::Cas(value, version) => ValueEntry::Cas(value, version),
+                DerivedValueEntry::Plain(value) => ValueEntry::Plain(value),
+            }
+        }
+    }
+
+    #[test]
+    fn value_entry_deserialization_matches_derived_impl() {
+        for json in [
+            r#"1"#,
+            r#""text""#,
+            r#"null"#,
+            r#"true"#,
+            r#"[1,2]"#,
+            r#"{}"#,
+            r#"{"value":"x"}"#,
+            r#"{"Cas":[{"a":1},7]}"#,
+            r#"{"Cas":[null,0]}"#,
+            r#"{"Cas":[[1,2],18446744073709551615]}"#,
+            r#"{"Cas":[1,-7]}"#,
+            r#"{"Cas":[1,7.5]}"#,
+            r#"{"Cas":[1,"7"]}"#,
+            r#"{"Cas":[1]}"#,
+            r#"{"Cas":[]}"#,
+            r#"{"Cas":[1,2,3]}"#,
+            r#"{"Cas":[1,2],"other":true}"#,
+            r#"{"Cas":"no array"}"#,
+            r#"{"Cas":null}"#,
+            r#"{"cas":[1,2]}"#,
+        ] {
+            let expected: ValueEntry = serde_json::from_str::<DerivedValueEntry>(json)
+                .unwrap()
+                .into();
+            let actual: ValueEntry = serde_json::from_str(json).unwrap();
+            assert_eq!(actual, expected, "{json}");
+            // also make sure nothing changes when nested in other structures
+            let nested = format!(r#"{{"v":{json}}}"#);
+            let actual: std::collections::HashMap<String, ValueEntry> =
+                serde_json::from_str(&nested).unwrap();
+            assert_eq!(actual["v"], expected, "{nested}");
+        }
+    }
+
+    #[test]
+    fn value_entry_roundtrips() {
+        for entry in [
+            ValueEntry::Plain(serde_json::json!({"a": [1, 2, {"b": null}]})),
+            ValueEntry::Plain(Value::Null),
+            ValueEntry::Cas(serde_json::json!({"a": 1}), 42),
+            ValueEntry::Cas(Value::Null, 0),
+        ] {
+            let json = serde_json::to_string(&entry).unwrap();
+            let restored: ValueEntry = serde_json::from_str(&json).unwrap();
+            assert_eq!(restored, entry, "{json}");
+        }
+    }
 
     #[test]
     fn topic_macro_generates_topic_correctly() {

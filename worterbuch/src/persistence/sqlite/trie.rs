@@ -20,7 +20,6 @@
 use crate::{persistence::error::PersistenceResult, store::StoreNode};
 use hashbrown::HashMap;
 use rusqlite::{Connection, params};
-use serde_json::Value;
 use std::{io, path::Path};
 use tokio::sync::oneshot;
 use tracing::trace;
@@ -236,7 +235,7 @@ impl SqliTrie {
 
                 if let Some(value) = value {
                     if build_path(&nodes, id, &mut path) {
-                        f(&path, parse_value_entry(&value)?)?;
+                        f(&path, serde_json::from_str::<ValueEntry>(&value)?)?;
                     } else {
                         deferred_entries.push((id, value));
                     }
@@ -258,7 +257,7 @@ impl SqliTrie {
                 )
                 .into());
             }
-            f(&path, parse_value_entry(&value)?)?;
+            f(&path, serde_json::from_str::<ValueEntry>(&value)?)?;
         }
 
         self.node_cache = node_cache;
@@ -507,21 +506,6 @@ impl SqliTrie {
     }
 }
 
-/// Equivalent to `serde_json::from_str::<ValueEntry>`, but considerably faster,
-/// since it avoids serde's buffering of untagged enum variants.
-fn parse_value_entry(json: &str) -> serde_json::Result<ValueEntry> {
-    let value: Value = serde_json::from_str(json)?;
-    if let Value::Object(map) = &value
-        && map.len() == 1
-        && let Some(Value::Array(cas)) = map.get("Cas")
-        && let [cas_value, Value::Number(version)] = cas.as_slice()
-        && let Some(version) = version.as_u64()
-    {
-        return Ok(ValueEntry::Cas(cas_value.clone(), version));
-    }
-    Ok(ValueEntry::Plain(value))
-}
-
 struct LoadedNode {
     parent_id: i64,
     key_segment: String,
@@ -634,31 +618,6 @@ mod test {
         assert_eq!(keys, vec!["a/b", "a/b/d", "a/b/k", "h", "i/j"]);
 
         let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn parse_value_entry_matches_serde() {
-        for json in [
-            r#"1"#,
-            r#""text""#,
-            r#"null"#,
-            r#"{"value":"x"}"#,
-            r#"{"Cas":[{"a":1},7]}"#,
-            r#"{"Cas":[1,-7]}"#,
-            r#"{"Cas":[1,7.5]}"#,
-            r#"{"Cas":[1]}"#,
-            r#"{"Cas":[1,2,3]}"#,
-            r#"{"Cas":[1,2],"other":true}"#,
-            r#"{"Cas":"no array"}"#,
-            r#"[1,2]"#,
-        ] {
-            let expected: ValueEntry = serde_json::from_str(json).expect("serde failed");
-            assert_eq!(
-                parse_value_entry(json).expect("parse failed"),
-                expected,
-                "{json}"
-            );
-        }
     }
 
     #[test]
