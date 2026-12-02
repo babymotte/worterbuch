@@ -287,6 +287,24 @@ impl PersistentStorageImpl {
         }
     }
 
+    /// Whether this storage writes changes to disk in the background on its own, so waiting for
+    /// [`Self::flush`] only delays the caller until it has caught up, but does not cause anything
+    /// to be written that would not have been written anyway.
+    pub fn writes_continuously(&self) -> bool {
+        match self {
+            // the JSON storage only writes on flush
+            PersistentStorageImpl::Json(_) => false,
+            // ReDB writes continuously, but compacts the database on flush
+            #[cfg(feature = "redb")]
+            PersistentStorageImpl::ReDB(_) => false,
+            #[cfg(feature = "sqlite")]
+            PersistentStorageImpl::SQLite(_) => true,
+            #[cfg(feature = "turso")]
+            PersistentStorageImpl::Turso(_) => true,
+            PersistentStorageImpl::Noop => true,
+        }
+    }
+
     pub async fn clear(&self) -> PersistenceResult<()> {
         match self {
             PersistentStorageImpl::Json(s) => s.clear().await,

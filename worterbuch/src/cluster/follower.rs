@@ -193,7 +193,7 @@ pub(crate) async fn run(
         .wrap("failed to perform initial sync")?;
     persistence_interval.reset();
     worterbuch
-        .flush()
+        .flush_unless_continuous()
         .await
         .into_wb_app_result()
         .wrap("failed to flush worterbuch")?;
@@ -322,7 +322,7 @@ async fn try_process_leader_message(
 async fn try_flush(worterbuch: &mut Worterbuch) -> WorterbuchAppResult<ControlFlow<()>> {
     debug!("Follower persistence interval triggered");
     worterbuch
-        .flush()
+        .flush_unless_continuous()
         .await
         .into_wb_app_result()
         .wrap("failed to flush worterbuch")?;
@@ -440,7 +440,7 @@ async fn initial_sync(start: InitStart, worterbuch: &mut Worterbuch) -> Worterbu
     unlock_persistence();
 
     worterbuch
-        .flush()
+        .flush_unless_continuous()
         .await
         .into_wb_app_result()
         .wrap("failed to flush worterbuch after initial sync")?;

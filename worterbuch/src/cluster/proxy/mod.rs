@@ -594,9 +594,9 @@ impl Proxy {
                         Ok(Some(msg)) => match sync.process(msg, &mut self.worterbuch).await {
                             Ok(Some(_)) => {
                                 info!("Received initial sync from leader in {} chunk(s).", sync.chunks());
+                                // this also flushes persistence
                                 self.initial_sync().await?;
                                 persistence_interval.reset();
-                                self.worterbuch.flush().await?;
                                 break;
                             },
                             Ok(None) => continue,
@@ -656,11 +656,14 @@ impl Proxy {
 
         unlock_persistence();
 
-        self.worterbuch.flush().await.map_err(|e| {
-            WorterbuchAppError::ClusterError(format!(
-                "Failed to flush storage after initial sync: {e}"
-            ))
-        })?;
+        self.worterbuch
+            .flush_unless_continuous()
+            .await
+            .map_err(|e| {
+                WorterbuchAppError::ClusterError(format!(
+                    "Failed to flush storage after initial sync: {e}"
+                ))
+            })?;
 
         trace!(exit = "initial_sync");
         Ok(())

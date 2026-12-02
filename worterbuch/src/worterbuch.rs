@@ -2279,6 +2279,18 @@ impl Worterbuch {
         self.persistent_storage = persistent_storage;
     }
 
+    /// Like [`Self::flush`], but does nothing if the persistent storage writes changes in the
+    /// background on its own anyway (see [`PersistentStorageImpl::writes_continuously`]). Use this
+    /// wherever there is no need to wait until everything is on disk (unlike e.g. on shutdown),
+    /// since with a large backlog of changes (e.g. after an initial sync with a leader) waiting
+    /// can take a long time.
+    pub(crate) async fn flush_unless_continuous(&mut self) -> PersistenceResult<()> {
+        if self.persistent_storage.writes_continuously() {
+            return Ok(());
+        }
+        self.flush().await
+    }
+
     pub(crate) async fn flush(&mut self) -> PersistenceResult<()> {
         let mut storage = mem::replace(&mut self.persistent_storage, PersistentStorageImpl::Noop);
         let res = storage.flush(self).await;
