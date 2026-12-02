@@ -317,6 +317,7 @@ impl SyncClientHandler {
                 .await
                 {
                     error!("Error forwarding messages to proxy: {e}");
+                    eprintln!("{e:?}");
                     parent_subsys
                         .request_local_shutdown_because("state-and-response-forwarder failed");
                 }
