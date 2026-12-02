@@ -18,10 +18,10 @@
  */
 
 use crate::CancellationToken;
-use std::time::Duration;
+use std::{io, time::Duration};
 use tokio::{
-    io::{BufReader, BufWriter, Lines},
-    net::tcp::{OwnedReadHalf, OwnedWriteHalf},
+    io::BufWriter,
+    net::tcp::OwnedWriteHalf,
     spawn,
     sync::{mpsc, oneshot},
 };
@@ -34,7 +34,7 @@ use worterbuch_common::{
 
 pub struct TcpClientSocket {
     tx: mpsc::Sender<ClientMessage>,
-    rx: Lines<BufReader<OwnedReadHalf>>,
+    rx: mpsc::Receiver<io::Result<Option<String>>>,
     closed: oneshot::Receiver<()>,
 }
 
@@ -42,7 +42,7 @@ impl TcpClientSocket {
     pub(crate) async fn new(
         cancellation_token: CancellationToken,
         tx: BufWriter<OwnedWriteHalf>,
-        rx: Lines<BufReader<OwnedReadHalf>>,
+        rx: mpsc::Receiver<io::Result<Option<String>>>,
         send_timeout: Duration,
         buffer_size: usize,
     ) -> Self {

@@ -18,7 +18,7 @@
  */
 
 use quinn::{
-    Connection, RecvStream, SendStream,
+    Connection, SendStream,
     rustls::{
         self, DigitallySignedStruct, SignatureScheme,
         client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
@@ -28,7 +28,7 @@ use quinn::{
 use rustls_platform_verifier::BuilderVerifierExt;
 use std::{io, sync::Arc, time::Duration};
 use tokio::{
-    io::{BufReader, BufWriter, Lines},
+    io::BufWriter,
     spawn,
     sync::{mpsc, oneshot},
 };
@@ -47,7 +47,7 @@ const ALPN_PROTOCOL: &[u8] = b"worterbuch";
 
 pub struct QuicClientSocket {
     tx: mpsc::Sender<ClientMessage>,
-    rx: Lines<BufReader<RecvStream>>,
+    rx: mpsc::Receiver<io::Result<Option<String>>>,
     closed: oneshot::Receiver<()>,
     // kept alive for as long as the socket is in use; streams hold their own
     // reference to the connection, but keeping this around too avoids any
@@ -60,7 +60,7 @@ impl QuicClientSocket {
         cancellation_token: CancellationToken,
         connection: Connection,
         tx: BufWriter<SendStream>,
-        rx: Lines<BufReader<RecvStream>>,
+        rx: mpsc::Receiver<io::Result<Option<String>>>,
         send_timeout: Duration,
         buffer_size: usize,
     ) -> Self {

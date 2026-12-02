@@ -39,10 +39,10 @@ use crate::{
 };
 use hashbrown::HashMap;
 use serde_json::json;
-use std::{future::pending, ops::ControlFlow, time::Duration};
+use std::{future::pending, io, ops::ControlFlow, time::Duration};
 use tokio::{
-    io::{BufReader, BufWriter, Lines},
-    net::tcp::{OwnedReadHalf, OwnedWriteHalf},
+    io::BufWriter,
+    net::tcp::OwnedWriteHalf,
     select,
     sync::{mpsc, oneshot},
 };
@@ -56,7 +56,7 @@ use worterbuch_common::{
         ClientInfo, ClientMessage, InternalAction, KeyValuePairs, SYSTEM_TOPIC_CLUSTER,
         SYSTEM_TOPIC_LEADER, SYSTEM_TOPIC_MODE, SYSTEM_TOPIC_ROOT, Trace, TransactionId, Value,
     },
-    receive_msg,
+    receive_lines, receive_msg,
     socket::{TcpSocketConfig, connect_to_tcp_server_socket},
     topic, write_line_and_flush,
 };
@@ -292,7 +292,7 @@ impl Proxy {
         // TODO should this be configurable?
         let timeout_duration = Duration::from_secs(1);
         let tcp_config = TcpSocketConfig::from(&self.config);
-        let (mut lines, leader_tx, _) =
+        let (lines, leader_tx, _) =
             match connect_to_tcp_server_socket(&leader_address, timeout_duration, tcp_config).await
             {
                 Ok(it) => it,
@@ -305,6 +305,12 @@ impl Proxy {
                     });
                 }
             };
+        let subsys = self.subsys.clone();
+        let mut lines = receive_lines(
+            move || subsys.clone().into_shutdown_requested(),
+            lines,
+            self.config.channel_buffer_size,
+        );
 
         let proxy_request_tx = init_request_sender(
             &self.subsys,
@@ -355,7 +361,7 @@ impl Proxy {
     async fn establish_leader_session(
         &mut self,
         leader_address: String,
-        lines: &mut Lines<BufReader<OwnedReadHalf>>,
+        lines: &mut mpsc::Receiver<io::Result<Option<String>>>,
         proxy_request_tx: &mpsc::Sender<ProxyMessage>,
         timeout: Option<Duration>,
     ) -> WorterbuchAppResult<Result<(), RunResult>> {
@@ -400,7 +406,7 @@ impl Proxy {
     async fn receive_welcome_message(
         &mut self,
         leader_address: String,
-        lines: &mut Lines<BufReader<OwnedReadHalf>>,
+        lines: &mut mpsc::Receiver<io::Result<Option<String>>>,
         timeout: Option<Duration>,
     ) -> WorterbuchAppResult<Result<LeaderWelcome, RunResult>> {
         trace!(enter = "receive_welcome_message", leader_address);
@@ -522,7 +528,7 @@ impl Proxy {
     async fn sync_with_leader(
         &mut self,
         leader_address: String,
-        lines: &mut Lines<BufReader<OwnedReadHalf>>,
+        lines: &mut mpsc::Receiver<io::Result<Option<String>>>,
         timeout: Option<Duration>,
     ) -> WorterbuchAppResult<Result<(), RunResult>> {
         trace!(enter = "sync_with_leader", leader_address);

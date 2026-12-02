@@ -32,8 +32,12 @@ use crate::{
     worterbuch_version,
 };
 use serde_json::json;
-use std::{net::SocketAddr, ops::ControlFlow, time::Duration};
-use tokio::{io::BufWriter, net::tcp::OwnedWriteHalf, sync::mpsc};
+use std::{io, net::SocketAddr, ops::ControlFlow, time::Duration};
+use tokio::{
+    io::{BufReader, BufWriter, Lines},
+    net::tcp::{OwnedReadHalf, OwnedWriteHalf},
+    sync::mpsc,
+};
 use tosub::{CancelOnShutdown, Subsystem};
 use totils::while_select;
 use tracing::{debug, error, info, trace, warn};
@@ -81,10 +85,13 @@ pub(crate) async fn run(
     // TODO should this be configurable?
     let timeout_duration = Duration::from_secs(1);
     let tcp_config = TcpSocketConfig::from(&config);
-    let (mut lines, leader_tx, leader_address) =
+    let (lines, leader_tx, leader_address) =
         connect_to_tcp_server_socket(&leader_address, timeout_duration, tcp_config)
             .await
             .wrap_with(|| format!("failed to connect to leader {}", leader_address))?;
+
+    let (line_tx, mut line_rx) = mpsc::channel(config.channel_buffer_size);
+    subsys.spawn("receiver", |s| recevie_messages(s, lines, line_tx));
 
     let follower_request_tx = init_request_sender(subsys, leader_tx, &config, leader_address);
 
@@ -92,7 +99,7 @@ pub(crate) async fn run(
 
     info!("Successfully connected to leader {leader_address}. Waiting for initial sync message …");
 
-    let Some(recv) = receive_msg(&mut lines, timeout)
+    let Some(recv) = receive_msg(&mut line_rx, timeout)
         .or_cancel_on_shutdown(subsys)
         .await
     else {
@@ -136,7 +143,7 @@ pub(crate) async fn run(
 
     info!("Handshake complete. Waiting for initial sync message …");
 
-    let Some(recv) = receive_msg(&mut lines, timeout)
+    let Some(recv) = receive_msg(&mut line_rx, timeout)
         .or_cancel_on_shutdown(subsys)
         .await
     else {
@@ -184,7 +191,7 @@ pub(crate) async fn run(
         biased;
         _ = subsys.shutdown_requested() => break,
         _ = persistence_interval.tick() => try_flush(&mut worterbuch).await?,
-        recv = receive_msg(&mut lines, None) => try_process_leader_message(recv, &mut worterbuch).await?,
+        recv = receive_msg(&mut line_rx, None) => try_process_leader_message(recv, &mut worterbuch).await?,
     }
 
     info!("Main loop stopped, shutting down.");
@@ -199,6 +206,45 @@ pub(crate) async fn run(
         },
     )
     .await
+}
+
+async fn recevie_messages(
+    s: Subsystem,
+    mut lines: Lines<BufReader<OwnedReadHalf>>,
+    line_tx: mpsc::Sender<io::Result<Option<String>>>,
+) -> miette::Result<()> {
+    while_select! {
+        biased;
+        _ = s.shutdown_requested() => break,
+        recv = lines.next_line() => {
+            match recv {
+                Ok(Some(line)) => {
+                    if let Err(e) = line_tx.send(Ok(Some(line))).await {
+                        error!("Failed to send received line to channel: {e}");
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    info!("Leader closed connection.");
+                    if let Err(e) = line_tx.send(Ok(None)).await {
+                        error!("Failed to send received line to channel: {e}");
+                        break;
+                    }
+                    break;
+                }
+                Err(e) => {
+                    error!("Error receiving line from leader: {e}");
+                    if let Err(e) = line_tx.send(Err(e)).await {
+                        error!("Failed to send received line to channel: {e}");
+                        break;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 async fn send_handshake(

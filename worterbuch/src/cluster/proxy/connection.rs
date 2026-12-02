@@ -31,10 +31,8 @@ use crate::{
 };
 use hashbrown::HashMap;
 use miette::{Context, IntoDiagnostic, bail};
-use std::ops::ControlFlow;
+use std::{io, ops::ControlFlow};
 use tokio::{
-    io::{BufReader, Lines},
-    net::tcp::OwnedReadHalf,
     select, spawn,
     sync::{mpsc, oneshot},
 };
@@ -82,7 +80,7 @@ pub struct LeaderConnection<'a> {
     proxy_request_tx: mpsc::Sender<ProxyMessage>,
     worterbuch: &'a mut Worterbuch,
     api_rx: &'a mut mpsc::Receiver<WbFunction>,
-    lines: Lines<BufReader<OwnedReadHalf>>,
+    lines: mpsc::Receiver<io::Result<Option<String>>>,
     locks: &'a mut Locks,
     leader_addresses: &'a mut Box<[String]>,
     leader_addresses_updated: bool,
@@ -95,7 +93,7 @@ impl<'a> LeaderConnection<'a> {
     pub fn new(
         proxy: &'a mut Proxy,
         proxy_request_tx: mpsc::Sender<ProxyMessage>,
-        lines: Lines<BufReader<OwnedReadHalf>>,
+        lines: mpsc::Receiver<io::Result<Option<String>>>,
         leader_address: String,
     ) -> Self {
         Self {

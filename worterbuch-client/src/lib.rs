@@ -1667,7 +1667,7 @@ async fn connect_ws(
 }
 
 #[cfg(feature = "tcp")]
-#[instrument(skip(cancellation_token, config, on_disconnect))]
+// #[instrument(skip(cancellation_token, config, on_disconnect))]
 async fn connect_tcp(
     cancellation_token: CancellationToken,
     host_addr: SocketAddr,
@@ -1681,20 +1681,26 @@ async fn connect_tcp(
     );
 
     let tcp_config = TcpSocketConfig::from(&config);
-    let (mut tcp_rx, mut tcp_tx, host_addr) =
+    let (tcp_rx, mut tcp_tx, host_addr) =
         connect_to_tcp_server_socket(&host_addr, timeout, tcp_config).await?;
+    let ct = cancellation_token.clone();
+    let mut tcp_rx = receive_lines(
+        move || ct.clone().cancelled_owned(),
+        tcp_rx,
+        config.channel_buffer_size,
+    );
 
     debug!("Connected to tcp://{host_addr}.");
 
     let Welcome { client_id, info } = select! {
-        line = tcp_rx.next_line() => match line {
-            Ok(None) => {
+        line = tcp_rx.recv() => match line {
+            None | Some(Ok(None)) => {
                 return Err(ConnectionError::IoError(Box::new(io::Error::new(
                     io::ErrorKind::ConnectionReset,
                     "connection closed before welcome message",
                 ))))
             }
-            Ok(Some(line)) => {
+            Some(Ok(Some(line))) => {
                 let msg = json::from_str::<ServerMessage>(&line);
                 match msg {
                     Ok(ServerMessage::Welcome(welcome)) => {
@@ -1715,7 +1721,7 @@ async fn connect_tcp(
                     }
                 }
             }
-            Err(e) => return Err(ConnectionError::IoError(Box::new(e))),
+            Some(Err(e)) => return Err(ConnectionError::IoError(Box::new(e))),
         },
         _ = sleep(timeout) => {
             return Err(ConnectionError::Timeout("Timeout while waiting for welcome message.".to_owned()));
@@ -1749,14 +1755,14 @@ async fn connect_tcp(
     )
     .await?;
 
-    match tcp_rx.next_line().await {
-        Ok(None) => {
+    match tcp_rx.recv().await {
+        None | Some(Ok(None)) => {
             return Err(ConnectionError::IoError(Box::new(io::Error::new(
                 io::ErrorKind::ConnectionReset,
                 "connection closed before handshake",
             ))));
         }
-        Ok(Some(line)) => match serde_json::from_str(&line) {
+        Some(Ok(Some(line))) => match serde_json::from_str(&line) {
             Ok(ServerMessage::Ack(_)) => {
                 debug!("Protocol switched to v{}.", proto_version.major());
             }
@@ -1779,7 +1785,7 @@ async fn connect_tcp(
                 ))));
             }
         },
-        Err(e) => {
+        Some(Err(e)) => {
             warn!("Server closed the connection");
             return Err(ConnectionError::IoError(Box::new(e)));
         }
@@ -1798,12 +1804,12 @@ async fn connect_tcp(
             )
             .await?;
 
-            match tcp_rx.next_line().await {
-                Ok(None) => Err(ConnectionError::IoError(Box::new(io::Error::new(
+            match tcp_rx.recv().await {
+                None | Some(Ok(None)) => Err(ConnectionError::IoError(Box::new(io::Error::new(
                     io::ErrorKind::ConnectionReset,
                     "connection closed before handshake",
                 )))),
-                Ok(Some(line)) => {
+                Some(Ok(Some(line))) => {
                     let msg = json::from_str::<ServerMessage>(&line);
                     match msg {
                         Ok(ServerMessage::Authorized(_)) => {
@@ -1840,7 +1846,7 @@ async fn connect_tcp(
                         )))),
                     }
                 }
-                Err(e) => Err(ConnectionError::IoError(Box::new(e))),
+                Some(Err(e)) => Err(ConnectionError::IoError(Box::new(e))),
             }
         } else {
             Err(ConnectionError::AuthorizationError(
@@ -2119,19 +2125,25 @@ async fn connect_quic(
     };
 
     let mut quic_tx = BufWriter::new(quic_tx);
-    let mut quic_rx = BufReader::new(quic_rx).lines();
+    let quic_rx = BufReader::new(quic_rx).lines();
+    let ct = cancellation_token.clone();
+    let mut quic_rx = receive_lines(
+        move || ct.clone().cancelled_owned(),
+        quic_rx,
+        config.channel_buffer_size,
+    );
 
     debug!("Connected to server.");
 
     let Welcome { client_id, info } = select! {
-        line = quic_rx.next_line() => match line {
-            Ok(None) => {
+        line = quic_rx.recv() => match line {
+            None | Some(Ok(None)) => {
                 return Err(ConnectionError::IoError(Box::new(io::Error::new(
                     io::ErrorKind::ConnectionReset,
                     "connection closed before welcome message",
                 ))))
             }
-            Ok(Some(line)) => {
+            Some(Ok(Some(line))) => {
                 let msg = json::from_str::<ServerMessage>(&line);
                 match msg {
                     Ok(ServerMessage::Welcome(welcome)) => {
@@ -2152,7 +2164,7 @@ async fn connect_quic(
                     }
                 }
             }
-            Err(e) => return Err(ConnectionError::IoError(Box::new(e))),
+            Some(Err(e)) => return Err(ConnectionError::IoError(Box::new(e))),
         },
         _ = sleep(timeout) => {
             return Err(ConnectionError::Timeout("Timeout while waiting for welcome message.".to_owned()));
@@ -2186,14 +2198,14 @@ async fn connect_quic(
     )
     .await?;
 
-    match quic_rx.next_line().await {
-        Ok(None) => {
+    match quic_rx.recv().await {
+        None | Some(Ok(None)) => {
             return Err(ConnectionError::IoError(Box::new(io::Error::new(
                 io::ErrorKind::ConnectionReset,
                 "connection closed before handshake",
             ))));
         }
-        Ok(Some(line)) => match serde_json::from_str(&line) {
+        Some(Ok(Some(line))) => match serde_json::from_str(&line) {
             Ok(ServerMessage::Ack(_)) => {
                 debug!("Protocol switched to v{}.", proto_version.major());
             }
@@ -2216,7 +2228,7 @@ async fn connect_quic(
                 ))));
             }
         },
-        Err(e) => {
+        Some(Err(e)) => {
             warn!("Server closed the connection");
             return Err(ConnectionError::IoError(Box::new(e)));
         }
@@ -2235,12 +2247,12 @@ async fn connect_quic(
             )
             .await?;
 
-            match quic_rx.next_line().await {
-                Ok(None) => Err(ConnectionError::IoError(Box::new(io::Error::new(
+            match quic_rx.recv().await {
+                None | Some(Ok(None)) => Err(ConnectionError::IoError(Box::new(io::Error::new(
                     io::ErrorKind::ConnectionReset,
                     "connection closed before handshake",
                 )))),
-                Ok(Some(line)) => {
+                Some(Ok(Some(line))) => {
                     let msg = json::from_str::<ServerMessage>(&line);
                     match msg {
                         Ok(ServerMessage::Authorized(_)) => {
@@ -2278,7 +2290,7 @@ async fn connect_quic(
                         )))),
                     }
                 }
-                Err(e) => Err(ConnectionError::IoError(Box::new(e))),
+                Some(Err(e)) => Err(ConnectionError::IoError(Box::new(e))),
             }
         } else {
             Err(ConnectionError::AuthorizationError(

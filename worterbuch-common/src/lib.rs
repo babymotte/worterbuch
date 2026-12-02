@@ -53,6 +53,7 @@ use tokio::{
     sync::{mpsc, oneshot},
     time::timeout,
 };
+use totils::while_select;
 use tracing::{Span, debug, error, trace, warn};
 use uuid::Uuid;
 
@@ -615,21 +616,67 @@ pub trait WbApi {
     fn entries(&self) -> impl Future<Output = WorterbuchResult<usize>> + Send;
 }
 
-pub async fn receive_msg<T: DeserializeOwned, R: AsyncRead + Unpin>(
-    rx: &mut Lines<BufReader<R>>,
+pub fn receive_lines<F, Fut, V: Send + 'static, R: AsyncRead + Unpin + Send + 'static>(
+    shutdown_request: F,
+    lines: Lines<BufReader<R>>,
+    channel_buffer_size: usize,
+) -> mpsc::Receiver<io::Result<Option<String>>>
+where
+    F: (FnMut() -> Fut) + Send + 'static,
+    Fut: IntoFuture<Output = V> + Send + 'static,
+    <Fut as IntoFuture>::IntoFuture: Send,
+{
+    let (line_tx, line_rx) = mpsc::channel(channel_buffer_size);
+    tokio::spawn(do_recevie_lines(shutdown_request, lines, line_tx));
+    line_rx
+}
+
+async fn do_recevie_lines<F, Fut, V, R: AsyncRead + Unpin>(
+    mut shutdown_request: F,
+    mut lines: Lines<BufReader<R>>,
+    line_tx: mpsc::Sender<io::Result<Option<String>>>,
+) where
+    F: FnMut() -> Fut,
+    Fut: IntoFuture<Output = V>,
+{
+    while_select! {
+        biased;
+        _ = shutdown_request() => break,
+        recv = lines.next_line() => {
+            match recv {
+                Ok(Some(line)) => {
+                    if line_tx.send(Ok(Some(line))).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    let _ = line_tx.send(Ok(None)).await;
+                    break;
+                }
+                Err(e) => {
+                    let _ = line_tx.send(Err(e)).await;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+pub async fn receive_msg<T: DeserializeOwned>(
+    rx: &mut mpsc::Receiver<io::Result<Option<String>>>,
     timeout: Option<Duration>,
 ) -> ConnectionResult<Option<T>> {
     let read = if let Some(timeout) = timeout {
-        tokio::time::timeout(timeout, rx.next_line()).await
+        tokio::time::timeout(timeout, rx.recv()).await
     } else {
-        Ok(rx.next_line().await)
+        Ok(rx.recv().await)
     };
     match read {
-        Ok(Ok(None)) => {
+        Ok(Some(Ok(None))) | Ok(None) => {
             warn!("No data received, connection closed by remote peer");
             Ok(None)
         }
-        Ok(Ok(Some(json))) => {
+        Ok(Some(Ok(Some(json)))) => {
             debug!("Received message");
             trace!(json);
             let sm = serde_json::from_str(&json);
@@ -639,10 +686,11 @@ pub async fn receive_msg<T: DeserializeOwned, R: AsyncRead + Unpin>(
             }
             Ok(sm?)
         }
-        Ok(Err(e)) => Err(e.into()),
-        Err(_) => Err(ConnectionError::Timeout(
-            "timeout while receiving message".to_owned(),
-        )),
+        Ok(Some(Err(e))) => Err(e.into()),
+        Err(_) => Err(ConnectionError::Timeout(format!(
+            "timeout ({:?}) while receiving message",
+            timeout.expect("must be present")
+        ))),
     }
 }
 
