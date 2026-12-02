@@ -356,21 +356,31 @@ impl<V> Node<V> {
     }
 }
 
-/// A subtree together with the path at which it is located in the store. Used to transfer a
-/// store in several chunks (see [`Node::into_chunks`] and [`Node::graft`]).
+/// A part of a store, used to transfer a store in several chunks (see [`Node::into_chunks`]).
+///
+/// There are two kinds of grafts:
+/// - If `children` is `None`, the subtree at `path` is exactly `node`, i.e. it replaces whatever
+///   was there before.
+/// - If `children` is `Some`, the subtree at `path` was too large to be sent in one piece. `node`
+///   then only carries the value of the node at `path` (no value means the node has none) and
+///   `children` lists the keys of all of its children. Their contents are sent in later grafts.
+///
+/// A graft for a path is always sent before any grafts for paths below it, so the grafts of all
+/// chunks can be applied to an existing store one after the other.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Graft<V> {
     #[serde(rename = "p")]
     pub path: Vec<RegularKeySegment>,
     #[serde(rename = "n")]
     pub node: Node<V>,
+    #[serde(rename = "c", skip_serializing_if = "Option::is_none", default)]
+    pub children: Option<Vec<RegularKeySegment>>,
 }
 
 impl<V> Node<V> {
     /// Splits this tree into chunks of grafts. Each chunk contains at most `max_values` values,
     /// unless `max_values` is 0, which is treated as 1. Subtrees are only split up if they do not
-    /// fit into a single chunk. Grafting all grafts of all chunks onto an empty node (in any
-    /// order) restores the original tree.
+    /// fit into a single chunk. There is always at least one chunk, even if the tree is empty.
     pub(crate) fn into_chunks(self, max_values: usize) -> Vec<Vec<Graft<V>>> {
         let mut chunker = Chunker {
             max_values: max_values.max(1),
@@ -378,13 +388,27 @@ impl<V> Node<V> {
             current: Vec::new(),
             current_values: 0,
         };
-        chunker.add(Vec::new(), self);
+        if self.count_values_up_to(0) == 0 {
+            // an empty tree still has to be transferred, so the receiver drops its old data
+            chunker.push(
+                Graft {
+                    path: Vec::new(),
+                    node: Node::default(),
+                    children: None,
+                },
+                0,
+            );
+        } else {
+            chunker.add(Vec::new(), self);
+        }
         chunker.finish()
     }
 
     /// Places the graft's node at the graft's path, creating intermediate nodes as needed. If
     /// there already is a node at that path, the graft's value (if any) replaces its value and the
-    /// graft's children are grafted onto its children recursively.
+    /// graft's children are grafted onto its children recursively. Unlike
+    /// [`Store::apply_sync_graft`], this never removes anything, so it can be used to assemble a
+    /// tree from grafts in any order.
     pub(crate) fn graft(&mut self, graft: Graft<V>) {
         let mut target = self;
         for segment in graft.path {
@@ -445,25 +469,38 @@ impl<V> Chunker<V> {
             if self.current_values + values > self.max_values {
                 self.flush();
             }
-            self.push(Graft { path, node }, values);
+            self.push(
+                Graft {
+                    path,
+                    node,
+                    children: None,
+                },
+                values,
+            );
             return;
         }
 
         // the subtree is too large for a single chunk, so split it up
-        let children = node.tree.take();
-        if node.value.is_some() {
-            if self.current_values + 1 > self.max_values {
-                self.flush();
-            }
-            self.push(
-                Graft {
-                    path: path.clone(),
-                    node,
-                },
-                1,
-            );
+        let children: Vec<(RegularKeySegment, Node<V>)> = node
+            .tree
+            .take()
+            .into_iter()
+            .flatten()
+            .filter(|(_, child)| child.count_values_up_to(0) > 0)
+            .collect();
+        if self.current_values + 1 > self.max_values {
+            self.flush();
         }
-        for (key, child) in children.into_iter().flatten() {
+        let value_count = usize::from(node.value.is_some());
+        self.push(
+            Graft {
+                path: path.clone(),
+                node,
+                children: Some(children.iter().map(|(key, _)| key.clone()).collect()),
+            },
+            value_count.max(1),
+        );
+        for (key, child) in children {
             let mut child_path = path.clone();
             child_path.push(key);
             self.add(child_path, child);
@@ -489,6 +526,7 @@ impl<V> Chunker<V> {
 }
 
 impl<V: Clone + PartialEq> Node<V> {
+    #[cfg(test)]
     fn diff(&self, data: &Node<V>) -> StoreDiff<V> {
         let mut diff = StoreDiff::<V>::default();
         let mut path = Vec::new();
@@ -1400,15 +1438,136 @@ impl Store {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn data(&self) -> &StoreNode {
+        &self.data
+    }
+
+    #[cfg(test)]
     pub(crate) fn reset(&mut self, data: StoreNode) {
         trace!("Resetting store to {data:?} …");
         self.data = data;
         self.count_entries();
     }
 
+    #[cfg(test)]
     pub(crate) fn reset_with_diff(&mut self, data: StoreNode) -> StoreDiff<ValueEntry> {
         let diff = self.data.diff(&data);
         self.reset(data);
+        diff
+    }
+
+    /// Applies a single graft received during the initial sync with a leader (see [`Graft`]) and
+    /// returns which values were removed/added/changed by it.
+    ///
+    /// The `$SYS` subtree is never touched by this, since it needs special treatment (see
+    /// [`Self::replace_sys_with_diff`]): grafts for paths inside `$SYS` must not be passed here
+    /// and a graft for the root must not contain a `$SYS` child.
+    ///
+    /// The number of entries is not updated, call [`Self::count_entries`] once the sync is done.
+    pub(crate) fn apply_sync_graft(&mut self, graft: Graft<ValueEntry>) -> StoreDiff<ValueEntry> {
+        let Graft {
+            path,
+            node,
+            children,
+        } = graft;
+        let mut diff = StoreDiff::default();
+        let at_root = path.is_empty();
+        let mut diff_path = path.clone();
+
+        let mut target = &mut self.data;
+        for segment in path {
+            target = target.get_or_create_child(segment).0;
+        }
+
+        match children {
+            None => {
+                // the graft replaces the whole subtree
+                let mut old = mem::replace(target, node);
+                let local_sys = if at_root {
+                    old.tree.as_mut().and_then(|t| t.remove(SYSTEM_TOPIC_ROOT))
+                } else {
+                    None
+                };
+                compute_node_diff(&old, target, &mut diff_path, &mut diff);
+                if let Some(local_sys) = local_sys {
+                    target.add_or_replace_child(SYSTEM_TOPIC_ROOT.to_owned(), local_sys);
+                }
+            }
+            Some(children) => {
+                // the graft only sets the node's value and its set of children, the contents of
+                // the children follow in later grafts
+                match (target.value.take(), node.value) {
+                    (Some(old_value), None) => diff.removed.push(DiffEntry {
+                        path: diff_path.clone(),
+                        value: old_value,
+                        ls_subscribers: None,
+                    }),
+                    (old_value, Some(new_value)) => {
+                        if old_value.as_ref() != Some(&new_value) {
+                            diff.added.push(DiffEntry {
+                                path: diff_path.clone(),
+                                value: new_value.clone(),
+                                ls_subscribers: None,
+                            });
+                        }
+                        target.value = Some(new_value);
+                    }
+                    (None, None) => {}
+                }
+
+                if let Some(tree) = &mut target.tree {
+                    let keep: HashSet<&str> = children.iter().map(String::as_str).collect();
+                    let obsolete: Vec<RegularKeySegment> = tree
+                        .keys()
+                        .filter(|key| {
+                            !keep.contains(key.as_str())
+                                && !(at_root && key.as_str() == SYSTEM_TOPIC_ROOT)
+                        })
+                        .cloned()
+                        .collect();
+                    let empty = Node::default();
+                    for key in obsolete {
+                        if let Some(child) = tree.remove(&key) {
+                            diff_path.push(key);
+                            compute_node_diff(&child, &empty, &mut diff_path, &mut diff);
+                            diff_path.pop();
+                        }
+                    }
+                    if tree.is_empty() {
+                        target.tree = None;
+                    }
+                }
+            }
+        }
+
+        diff
+    }
+
+    /// Replaces the `$SYS` subtree and returns which values were removed/added/changed by it.
+    pub(crate) fn replace_sys_with_diff(
+        &mut self,
+        sys: Option<StoreNode>,
+    ) -> StoreDiff<ValueEntry> {
+        let old_sys = self
+            .data
+            .tree
+            .as_mut()
+            .and_then(|t| t.remove(SYSTEM_TOPIC_ROOT))
+            .unwrap_or_default();
+        let new_sys = sys.unwrap_or_default();
+
+        let mut diff = StoreDiff::default();
+        let mut path = vec![SYSTEM_TOPIC_ROOT.to_owned()];
+        compute_node_diff(&old_sys, &new_sys, &mut path, &mut diff);
+
+        if new_sys.value.is_some() || !new_sys.is_empty() {
+            self.data
+                .add_or_replace_child(SYSTEM_TOPIC_ROOT.to_owned(), new_sys);
+        } else if self.data.is_empty() {
+            self.data.tree = None;
+        }
+
         diff
     }
 
@@ -1543,6 +1702,7 @@ mod test {
                 value: Some(ValueEntry::Cas(json!("protected"), 7)),
                 tree: None,
             },
+            children: None,
         });
         tree
     }
@@ -1571,7 +1731,6 @@ mod test {
             for chunk in &chunks {
                 assert!(!chunk.is_empty(), "max_values={max_values}");
                 let values: usize = chunk.iter().map(|g| Store::ncount_values(&g.node)).sum();
-                assert!(values >= 1, "max_values={max_values}");
                 assert!(values <= max_values.max(1), "max_values={max_values}");
             }
             if max_values >= total {
@@ -1592,8 +1751,174 @@ mod test {
     }
 
     #[test]
-    fn chunking_empty_tree_yields_no_chunks() {
-        assert!(StoreNode::default().into_chunks(10).is_empty());
+    fn chunking_empty_tree_yields_single_empty_graft() {
+        let chunks = StoreNode::default().into_chunks(10);
+        assert_eq!(
+            chunks,
+            vec![vec![Graft {
+                path: Vec::new(),
+                node: StoreNode::default(),
+                children: None,
+            }]]
+        );
+    }
+
+    #[test]
+    fn split_nodes_are_sent_before_their_children() {
+        let chunks = chunking_test_tree().into_chunks(3);
+        let grafts: Vec<_> = chunks.into_iter().flatten().collect();
+        for (i, graft) in grafts.iter().enumerate() {
+            for earlier in &grafts[..i] {
+                assert!(
+                    !graft.path.starts_with(&earlier.path) || earlier.children.is_some(),
+                    "{:?} is inside {:?}, which was not split",
+                    graft.path,
+                    earlier.path
+                );
+            }
+            if !graft.path.is_empty() {
+                let parent = &graft.path[..graft.path.len() - 1];
+                let key = &graft.path[graft.path.len() - 1];
+                assert!(
+                    grafts[..i].iter().any(|g| g.path == parent
+                        && g.children.as_ref().is_some_and(|c| c.contains(key))),
+                    "parent of {:?} was not sent before it",
+                    graft.path
+                );
+            }
+        }
+    }
+
+    fn tree_from(entries: &[(&str, Value)]) -> StoreNode {
+        let data: HashMap<String, Value> = entries
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+            .collect();
+        dummy_state_store(&data).store
+    }
+
+    fn sorted_entries(entries: Vec<DiffEntry<ValueEntry>>) -> Vec<(String, ValueEntry)> {
+        let mut entries: Vec<_> = entries
+            .into_iter()
+            .map(|e| (e.path.join("/"), e.value))
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        entries
+    }
+
+    #[test]
+    fn applying_sync_grafts_produces_leader_state_and_diff() {
+        let mut local_entries = vec![
+            ("b", json!("inner value, removed on leader")),
+            ("c/1", json!(1)),
+            ("$SYS/local", json!("stays")),
+        ];
+        let mut leader_entries = vec![("c/1", json!(2)), ("new/x/y", json!("added"))];
+        let keys: Vec<String> = (0..20).map(|i| format!("a/{i}")).collect();
+        for (i, key) in keys.iter().enumerate() {
+            local_entries.push((key, json!(i)));
+            // one changed value
+            leader_entries.push((key, json!(if i == 3 { 33 } else { i })));
+        }
+        let gone: Vec<String> = (0..10).map(|i| format!("gone/{i}/z")).collect();
+        for key in &gone {
+            local_entries.push((key, json!("removed on leader")));
+        }
+        let b_children: Vec<String> = (0..10).map(|i| format!("b/{i}")).collect();
+        for key in &b_children {
+            local_entries.push((key, json!("unchanged")));
+            leader_entries.push((key, json!("unchanged")));
+        }
+        local_entries.push(("a/5/x", json!("removed on leader")));
+
+        let local = tree_from(&local_entries);
+        let leader = tree_from(&leader_entries);
+
+        let mut local_without_sys = local.clone();
+        local_without_sys.strip();
+        let expected_diff = local_without_sys.diff(&leader);
+        let expected_removed = sorted_entries(expected_diff.removed);
+        let expected_added = sorted_entries(expected_diff.added);
+        let mut expected_data = leader.clone();
+        expected_data.add_or_replace_child(
+            SYSTEM_TOPIC_ROOT.to_owned(),
+            local.get_child(SYSTEM_TOPIC_ROOT).unwrap().clone(),
+        );
+
+        for max_values in [1, 2, 3, 7, 20, 64, 1000] {
+            let mut store = Store::default();
+            store.reset(local.clone());
+            let mut diff = StoreDiff::default();
+            for graft in leader.clone().into_chunks(max_values).into_iter().flatten() {
+                let d = store.apply_sync_graft(graft);
+                diff.removed.extend(d.removed);
+                diff.added.extend(d.added);
+            }
+            store.count_entries();
+
+            assert_eq!(store.data, expected_data, "max_values={max_values}");
+            assert_eq!(store.len, Store::ncount_values(&expected_data));
+            assert_eq!(
+                sorted_entries(diff.removed),
+                expected_removed,
+                "max_values={max_values}"
+            );
+            assert_eq!(
+                sorted_entries(diff.added),
+                expected_added,
+                "max_values={max_values}"
+            );
+        }
+    }
+
+    #[test]
+    fn applying_empty_sync_clears_everything_but_sys() {
+        let local = tree_from(&[("a/b", json!(1)), ("c", json!(2)), ("$SYS/x", json!(3))]);
+        let mut store = Store::default();
+        store.reset(local);
+        let mut removed = Vec::new();
+        for graft in StoreNode::default().into_chunks(10).into_iter().flatten() {
+            removed.extend(store.apply_sync_graft(graft).removed);
+        }
+        assert_eq!(store.data, tree_from(&[("$SYS/x", json!(3))]));
+        assert_eq!(
+            sorted_entries(removed),
+            vec![
+                ("a/b".to_owned(), ValueEntry::Plain(json!(1))),
+                ("c".to_owned(), ValueEntry::Plain(json!(2)))
+            ]
+        );
+    }
+
+    #[test]
+    fn replacing_sys_reports_diff() {
+        let mut store = Store::default();
+        store.reset(tree_from(&[
+            ("a", json!(1)),
+            ("$SYS/x", json!(1)),
+            ("$SYS/y", json!(2)),
+        ]));
+        let new_sys = tree_from(&[("y", json!(3)), ("z", json!(4))]);
+        let diff = store.replace_sys_with_diff(Some(new_sys));
+        assert_eq!(
+            store.data,
+            tree_from(&[("a", json!(1)), ("$SYS/y", json!(3)), ("$SYS/z", json!(4))])
+        );
+        assert_eq!(
+            sorted_entries(diff.removed),
+            vec![("$SYS/x".to_owned(), ValueEntry::Plain(json!(1)))]
+        );
+        assert_eq!(
+            sorted_entries(diff.added),
+            vec![
+                ("$SYS/y".to_owned(), ValueEntry::Plain(json!(3))),
+                ("$SYS/z".to_owned(), ValueEntry::Plain(json!(4)))
+            ]
+        );
+
+        let diff = store.replace_sys_with_diff(None);
+        assert_eq!(store.data, tree_from(&[("a", json!(1))]));
+        assert_eq!(diff.removed.len(), 2);
     }
 
     #[test]

@@ -22,10 +22,11 @@ use crate::{
     cluster::{
         Mode,
         protocol::{
-            ClientWriteCommand, ClusterStateChange, FollowerHandshake, Handshake, LeaderMessage,
-            LeaderWelcome, ProxyMessage, StateSync, StateSyncAssembler,
+            ClientWriteCommand, ClusterStateChange, FollowerHandshake, Handshake, InitStart,
+            LeaderMessage, LeaderWelcome, ProxyMessage,
         },
         shutdown,
+        sync::{IncrementalSync, SyncError},
     },
     error::{IntoWbAppResult, WorterbuchAppError, WorterbuchAppResult, WrappedResult},
     persistence::unlock_persistence,
@@ -143,8 +144,8 @@ pub(crate) async fn run(
 
     info!("Handshake complete. Waiting for initial sync message …");
 
-    let mut assembler = StateSyncAssembler::default();
-    let state = loop {
+    let mut sync = IncrementalSync::new(false);
+    let start = loop {
         // initial sync chunks may be large and take a while to parse, so we don't want to do
         // that on the async runtime
         let Some(recv) = receive_msg_blocking(&mut line_rx, timeout)
@@ -159,10 +160,15 @@ pub(crate) async fn run(
 
         debug!("Received leader message");
         match recv {
-            Ok(Some(msg)) => match assembler.process(msg) {
-                Ok(Some(state)) => break state,
+            Ok(Some(msg)) => match sync.process(msg, &mut worterbuch).await {
+                Ok(Some(start)) => break start,
                 Ok(None) => continue,
-                Err(e) => return Err(WorterbuchAppError::ClusterError(e)),
+                Err(SyncError::Protocol(e)) => return Err(WorterbuchAppError::ClusterError(e)),
+                Err(SyncError::Worterbuch(e)) => {
+                    return Err::<(), _>(e)
+                        .into_wb_app_result()
+                        .wrap("failed to apply initial sync");
+                }
             },
             Ok(None) => {
                 return Err(WorterbuchAppError::ClusterError(
@@ -179,10 +185,9 @@ pub(crate) async fn run(
 
     info!(
         "Received initial sync from leader in {} chunk(s).",
-        assembler.chunks()
+        sync.chunks()
     );
-    trace!(?state);
-    initial_sync(state, &mut worterbuch)
+    initial_sync(start, &mut worterbuch)
         .await
         .into_wb_app_result()
         .wrap("failed to perform initial sync")?;
@@ -370,17 +375,9 @@ async fn forward_client_request(
     ControlFlow::Continue(())
 }
 
-async fn initial_sync(
-    state_sync: StateSync,
-    worterbuch: &mut Worterbuch,
-) -> WorterbuchAppResult<()> {
-    worterbuch
-        .reset_store(state_sync.store)
-        .await
-        .into_wb_app_result()
-        .wrap("failed to reset worterbuch store")?;
-
-    for (client, grave_goods) in state_sync.grave_goods {
+/// Completes the initial sync after the store has been synced with the leader.
+async fn initial_sync(start: InitStart, worterbuch: &mut Worterbuch) -> WorterbuchAppResult<()> {
+    for (client, grave_goods) in start.grave_goods {
         worterbuch
             .internal_set(
                 topic!(
@@ -398,7 +395,7 @@ async fn initial_sync(
             .into_wb_app_result()
             .wrap("failed to set grave goods in worterbuch")?;
     }
-    for (client, last_will) in state_sync.last_wills {
+    for (client, last_will) in start.last_wills {
         worterbuch
             .internal_set(
                 topic!(

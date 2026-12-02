@@ -26,7 +26,7 @@ use crate::{
     error::WorterbuchAppResult,
     persistence::{PersistentStorageImpl, error::PersistenceResult},
     server::common::{UpdatedLocks, protocol::ServerMessageBroadcaster},
-    store::{PersistedStore, Store, StoreNode},
+    store::{Graft, PersistedStore, Store, StoreDiff, StoreNode},
     subscribers::{EventSender, LsSubscriber, Subscriber, Subscribers},
 };
 use chrono::prelude::{DateTime, Utc};
@@ -1977,101 +1977,118 @@ impl Worterbuch {
             .map(ToOwned::to_owned)
     }
 
-    pub(crate) async fn reset_store(&mut self, data: StoreNode) -> WorterbuchResult<()> {
-        self.reset_persistent_storage(&data).await?;
-
-        self.store.reset(data);
-
+    /// Applies one chunk of the initial sync received from the leader (see
+    /// [`crate::store::Graft`]). Changes are written to persistent storage and, if `notify` is set,
+    /// subscribers are notified about them.
+    ///
+    /// Grafts for the `$SYS` subtree must not be passed here, they are applied all at once by
+    /// [`Self::finish_sync`].
+    pub(crate) async fn apply_sync_chunk(
+        &mut self,
+        grafts: Vec<Graft<ValueEntry>>,
+        notify: bool,
+    ) -> WorterbuchResult<()> {
+        for graft in grafts {
+            let diff = self.store.apply_sync_graft(graft);
+            self.process_sync_diff(diff, true, notify).await?;
+        }
         Ok(())
     }
 
-    // reset function used by followers and proxies after receiving the inital sync message form the leader
-    pub(crate) async fn reset_store_and_notify_subscribers(
+    /// Completes the initial sync with the leader by replacing the `$SYS` subtree with `sys`.
+    ///
+    /// Proxies (`retain_local_sys`) keep the parts of their `$SYS` subtree that are not owned by
+    /// the leader (see [`crate::store::Store::merge_local_sys_into`]). Followers take the leader's
+    /// `$SYS` subtree as it is and drop the persisted grave goods and last wills of all clients
+    /// they knew before, since the leader sends them the current ones separately.
+    pub(crate) async fn finish_sync(
         &mut self,
-        mut data: StoreNode,
-        retain_sys: bool,
+        sys: Option<StoreNode>,
+        retain_local_sys: bool,
+        notify: bool,
     ) -> WorterbuchResult<()> {
-        if retain_sys {
+        let new_sys = if retain_local_sys {
+            let mut data = StoreNode::default();
+            if let Some(sys) = sys {
+                data.add_or_replace_child(SYSTEM_TOPIC_ROOT.to_owned(), sys);
+            }
             let local_clients: Vec<ClientId> = self.clients.keys().copied().collect();
             self.store.merge_local_sys_into(&mut data, &local_clients);
-        }
+            data.tree.and_then(|mut t| t.remove(SYSTEM_TOPIC_ROOT))
+        } else {
+            self.drop_persisted_grave_goods_and_last_wills().await?;
+            sys
+        };
 
-        self.reset_persistent_storage(&data).await?;
+        let diff = self.store.replace_sys_with_diff(new_sys);
+        self.store.count_entries();
+        // values in $SYS are not persisted (except for grave goods and last wills, which are
+        // handled separately)
+        self.process_sync_diff(diff, false, notify).await
+    }
 
-        let diff = self.store.reset_with_diff(data);
-
-        for entry in diff.removed {
-            let key = entry.path.join("/");
-            self.notify_subscribers(
-                &entry.path,
-                &key,
-                entry.value.as_ref(),
-                true,
-                true,
-                Trace::InternalAction(InternalAction::LeaderSync),
-            )
-            .await;
-            if let Some(ls_subscribers) = entry.ls_subscribers {
-                self.notify_ls_subscribers(
-                    ls_subscribers,
-                    Trace::InternalAction(InternalAction::LeaderSync),
-                )
-                .await;
-            }
-        }
-
-        for entry in diff.added {
-            let key = entry.path.join("/");
-            self.notify_subscribers(
-                &entry.path,
-                &key,
-                entry.value.as_ref(),
-                true,
-                false,
-                Trace::InternalAction(InternalAction::LeaderSync),
-            )
-            .await;
-            if let Some(ls_subscribers) = entry.ls_subscribers {
-                self.notify_ls_subscribers(
-                    ls_subscribers,
-                    Trace::InternalAction(InternalAction::LeaderSync),
-                )
-                .await;
-            }
+    async fn drop_persisted_grave_goods_and_last_wills(&mut self) -> WorterbuchResult<()> {
+        let mut clients: HashSet<ClientId> = self.grave_goods().into_keys().collect();
+        clients.extend(self.last_wills().into_keys());
+        for client in clients {
+            self.persistent_storage
+                .remove_grave_goods_and_last_will(client)
+                .await
+                .map_err(|e| {
+                    WorterbuchError::IoError(
+                        io::Error::other(e),
+                        "Failed to remove grave goods and last will from persistent storage"
+                            .to_owned(),
+                    )
+                })?;
         }
         Ok(())
     }
 
-    async fn reset_persistent_storage(
+    async fn process_sync_diff(
         &mut self,
-        data: &crate::store::Node<ValueEntry>,
-    ) -> Result<(), WorterbuchError> {
-        self.persistent_storage.clear().await.map_err(|e| {
-            WorterbuchError::IoError(io::Error::other(e), "Failed to clear storage".to_owned())
-        })?;
-        let mut stack: Vec<(&StoreNode, Vec<&RegularKeySegment>)> = vec![(data, vec![])];
-        while let Some((node, path)) = stack.pop() {
-            if let Some(value) = node.value() {
-                let key = path
-                    .iter()
-                    .map(|s| s.to_owned().to_owned())
-                    .reduce(|a, b| format!("{a}/{b}"))
-                    .unwrap_or_else(|| "".to_owned());
-                self.persistent_storage
-                    .update_value(&key, value, None)
-                    .await
-                    .map_err(|e| {
-                        WorterbuchError::IoError(
-                            io::Error::other(e),
-                            "Failed to insert value into persistent storage".to_owned(),
-                        )
-                    })?;
+        diff: StoreDiff<ValueEntry>,
+        persist: bool,
+        notify: bool,
+    ) -> WorterbuchResult<()> {
+        for (entry, deleted) in diff
+            .removed
+            .into_iter()
+            .map(|e| (e, true))
+            .chain(diff.added.into_iter().map(|e| (e, false)))
+        {
+            let key = entry.path.join("/");
+            if persist {
+                if deleted {
+                    self.persistent_storage.delete_value(&key, None).await
+                } else {
+                    self.persistent_storage
+                        .update_value(&key, &entry.value, None)
+                        .await
+                }
+                .map_err(|e| {
+                    WorterbuchError::IoError(
+                        io::Error::other(e),
+                        "Failed to update persistent storage".to_owned(),
+                    )
+                })?;
             }
-            if let Some(children) = &node.tree {
-                for (key, child) in children.iter() {
-                    let mut child_path = path.clone();
-                    child_path.push(key);
-                    stack.push((child, child_path));
+            if notify {
+                self.notify_subscribers(
+                    &entry.path,
+                    &key,
+                    entry.value.as_ref(),
+                    true,
+                    deleted,
+                    Trace::InternalAction(InternalAction::LeaderSync),
+                )
+                .await;
+                if let Some(ls_subscribers) = entry.ls_subscribers {
+                    self.notify_ls_subscribers(
+                        ls_subscribers,
+                        Trace::InternalAction(InternalAction::LeaderSync),
+                    )
+                    .await;
                 }
             }
         }
@@ -2493,6 +2510,118 @@ mod test {
     use worterbuch_common::protocol::v1::ClientInfo;
 
     use super::*;
+    use crate::cluster::{
+        protocol::{InitStart, LeaderMessage, StateSync},
+        sync::{IncrementalSync, SyncError},
+    };
+
+    fn tree_from(entries: &[(&str, Value)]) -> StoreNode {
+        let data: HashMap<String, Value> = entries
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+            .collect();
+        crate::store::dummy_state_store(&data).store
+    }
+
+    async fn run_incremental_sync(proxy: bool, chunk_size: usize) -> Worterbuch {
+        let mut config = Config::new(None).await.unwrap();
+        config.use_persistence = false;
+        let mut wb = Worterbuch::with_config(config);
+        wb.store.reset(tree_from(&[
+            ("a/old", json!(1)),
+            ("a/same", json!(2)),
+            ("$SYS/other", json!("local")),
+            ("$SYS/locks/stale", json!("local")),
+        ]));
+
+        let leader = tree_from(&[
+            ("a/same", json!(2)),
+            ("a/new", json!(3)),
+            ("b/c", json!(4)),
+            ("$SYS/locks/current", json!("leader")),
+        ]);
+        let state = StateSync {
+            store: leader,
+            grave_goods: HashMap::new(),
+            last_wills: HashMap::new(),
+        };
+
+        let mut sync = IncrementalSync::new(proxy);
+        let mut done = false;
+        for msg in state.into_messages(chunk_size) {
+            assert!(!done, "sync finished before last message");
+            done = sync.process(msg, &mut wb).await.unwrap().is_some();
+        }
+        assert!(done, "sync did not finish");
+        wb
+    }
+
+    #[tokio::test]
+    async fn incremental_sync_keeps_local_sys_on_proxies() {
+        for chunk_size in [1, 2, 100] {
+            let wb = run_incremental_sync(true, chunk_size).await;
+            assert_eq!(
+                wb.store.data(),
+                &tree_from(&[
+                    ("a/same", json!(2)),
+                    ("a/new", json!(3)),
+                    ("b/c", json!(4)),
+                    ("$SYS/other", json!("local")),
+                    ("$SYS/locks/current", json!("leader")),
+                ]),
+                "chunk_size={chunk_size}"
+            );
+            assert_eq!(wb.store.len(), 5);
+        }
+    }
+
+    #[tokio::test]
+    async fn incremental_sync_replaces_sys_on_followers() {
+        for chunk_size in [1, 2, 100] {
+            let wb = run_incremental_sync(false, chunk_size).await;
+            assert_eq!(
+                wb.store.data(),
+                &tree_from(&[
+                    ("a/same", json!(2)),
+                    ("a/new", json!(3)),
+                    ("b/c", json!(4)),
+                    ("$SYS/locks/current", json!("leader")),
+                ]),
+                "chunk_size={chunk_size}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn incremental_sync_rejects_unexpected_messages() {
+        let mut config = Config::new(None).await.unwrap();
+        config.use_persistence = false;
+        let mut wb = Worterbuch::with_config(config);
+
+        let mut sync = IncrementalSync::new(true);
+        assert!(matches!(
+            sync.process(LeaderMessage::InitEnd, &mut wb).await,
+            Err(SyncError::Protocol(_))
+        ));
+        assert!(matches!(
+            sync.process(LeaderMessage::InitChunk(Vec::new()), &mut wb)
+                .await,
+            Err(SyncError::Protocol(_))
+        ));
+
+        let start = || {
+            LeaderMessage::InitStart(InitStart {
+                grave_goods: HashMap::new(),
+                last_wills: HashMap::new(),
+            })
+        };
+        let mut sync = IncrementalSync::new(true);
+        assert!(sync.process(start(), &mut wb).await.unwrap().is_none());
+        assert!(matches!(
+            sync.process(start(), &mut wb).await,
+            Err(SyncError::Protocol(_))
+        ));
+    }
 
     #[tokio::test]
     async fn export_removes_system_keys() {

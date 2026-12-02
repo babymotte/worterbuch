@@ -25,15 +25,15 @@ use crate::{
         LeaderState, Mode,
         protocol::{
             Connected, Handshake, LeaderMessage, LeaderWelcome, ProxyHandshake, ProxyId,
-            ProxyMessage, StateSyncAssembler, locks::Locks,
+            ProxyMessage, locks::Locks,
         },
         proxy::connection::{LeaderConnection, PendingRequest},
         shutdown,
+        sync::{IncrementalSync, SyncError},
     },
     error::{WorterbuchAppError, WorterbuchAppResult},
     persistence::unlock_persistence,
     server::common::WbFunction,
-    store::StoreNode,
     worterbuch::Worterbuch,
     worterbuch_version,
 };
@@ -545,7 +545,7 @@ impl Proxy {
             )
             .await?;
         let mut persistence_interval = self.config.persistence_interval();
-        let mut assembler = StateSyncAssembler::default();
+        let mut sync = IncrementalSync::new(true);
         loop {
             select! {
                 biased;
@@ -588,23 +588,26 @@ impl Proxy {
                         Err(e) => Err(e),
                     };
                     match recv {
-                        Ok(Some(msg)) => match assembler.process(msg) {
-                            Ok(Some(state)) => {
-                                info!("Received initial sync from leader in {} chunk(s).", assembler.chunks());
-                                trace!(?state);
-                                self.initial_sync(state.store).await?;
+                        Ok(Some(msg)) => match sync.process(msg, &mut self.worterbuch).await {
+                            Ok(Some(_)) => {
+                                info!("Received initial sync from leader in {} chunk(s).", sync.chunks());
+                                self.initial_sync().await?;
                                 persistence_interval.reset();
                                 self.worterbuch.flush().await?;
                                 break;
                             },
                             Ok(None) => continue,
-                            Err(e) => {
+                            Err(SyncError::Protocol(e)) => {
                                 warn!("{e}");
                                 trace!(exit = "sync_with_leader");
                                 return Ok(Err(RunResult {
                                     leader_addresses_updated: false,
                                     initial_connection_successful: false,
                                 }));
+                            },
+                            Err(SyncError::Worterbuch(e)) => {
+                                trace!(exit = "sync_with_leader");
+                                return Err(e.into());
                             },
                         },
                         Ok(None) => {
@@ -634,12 +637,9 @@ impl Proxy {
         Ok(Ok(()))
     }
 
-    async fn initial_sync(&mut self, store: StoreNode) -> WorterbuchAppResult<()> {
+    /// Completes the initial sync after the store has been synced with the leader.
+    async fn initial_sync(&mut self) -> WorterbuchAppResult<()> {
         trace!(enter = "initial_sync");
-
-        self.worterbuch
-            .reset_store_and_notify_subscribers(store, true)
-            .await?;
 
         self.worterbuch
             .internal_set(

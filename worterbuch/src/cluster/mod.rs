@@ -22,6 +22,7 @@ pub(crate) mod leader;
 pub mod protocol;
 pub(crate) mod proxy;
 pub(crate) mod standalone;
+pub(crate) mod sync;
 
 use crate::{
     Config, Servers,

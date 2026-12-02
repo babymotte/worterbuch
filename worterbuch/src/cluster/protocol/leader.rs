@@ -67,60 +67,6 @@ impl StateSync {
     }
 }
 
-/// Reassembles a [`StateSync`] from the messages of the initial sync protocol.
-#[derive(Debug, Default)]
-pub struct StateSyncAssembler {
-    start: Option<InitStart>,
-    store: StoreNode,
-    chunks: usize,
-}
-
-impl StateSyncAssembler {
-    /// Processes the next message received from the leader. Returns the complete state once
-    /// [`LeaderMessage::InitEnd`] was received, `None` if more messages are expected, or an error
-    /// describing the protocol violation if the message was not expected at this point.
-    pub fn process(&mut self, msg: LeaderMessage) -> Result<Option<StateSync>, String> {
-        match (msg, &self.start) {
-            (LeaderMessage::InitStart(start), None) => {
-                self.start = Some(start);
-                Ok(None)
-            }
-            (LeaderMessage::InitChunk(grafts), Some(_)) => {
-                self.chunks += 1;
-                for graft in grafts {
-                    self.store.graft(graft);
-                }
-                Ok(None)
-            }
-            (LeaderMessage::InitEnd, Some(_)) => {
-                let InitStart {
-                    grave_goods,
-                    last_wills,
-                } = self.start.take().unwrap_or_else(|| InitStart {
-                    grave_goods: HashMap::new(),
-                    last_wills: HashMap::new(),
-                });
-                Ok(Some(StateSync {
-                    store: std::mem::take(&mut self.store),
-                    grave_goods,
-                    last_wills,
-                }))
-            }
-            (msg, None) => Err(format!(
-                "Expected start of initial sync, but got something different: {msg:?}"
-            )),
-            (msg, Some(_)) => Err(format!(
-                "Expected initial sync chunk, but got something different: {msg:?}"
-            )),
-        }
-    }
-
-    /// The number of chunks received so far.
-    pub fn chunks(&self) -> usize {
-        self.chunks
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LeaderWelcome {
@@ -130,7 +76,7 @@ pub struct LeaderWelcome {
 
 /// The complete state transferred from the leader to a follower/proxy during the initial sync. It
 /// is never sent as a single message, see [`StateSync::into_messages`] and
-/// [`StateSyncAssembler`].
+/// [`crate::cluster::sync::IncrementalSync`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StateSync {
