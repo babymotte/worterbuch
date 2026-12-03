@@ -49,6 +49,9 @@ use worterbuch_common::{
 
 /// How often pending value changes are written to the database.
 const FLUSH_INTERVAL: Duration = Duration::from_millis(10);
+/// Maximum number of values written in a single transaction, so store actions never have to wait
+/// long for a backlog of pending values to be written
+const MAX_BATCH_SIZE: usize = 10_000;
 
 /// Actions that are sent to the SQLite thread. Value changes are not sent as actions but
 /// collected in [`PendingWrites`].
@@ -225,7 +228,7 @@ fn run(
 }
 
 async fn run_loop(
-    mut db: SqliTrie,
+    db: SqliTrie,
     mut rx: mpsc::Receiver<StoreAction>,
     pending: SharedPendingWrites,
     config: Config,
@@ -234,17 +237,15 @@ async fn run_loop(
     let mut interval = tokio::time::interval(FLUSH_INTERVAL);
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
+    let mut writer = Writer::new(db, pending);
     let mut update_timestamp = false;
+    let mut more_pending = false;
 
     loop {
         select! {
-            _ = interval.tick() => {
-                update_timestamp |= flush_pending_writes(&mut db, &pending);
-            }
+            // actions first, so they never have to wait for more than one batch of values
+            biased;
             action = rx.recv() => {
-                // write pending changes first, so actions observe all changes made before them
-                update_timestamp |= flush_pending_writes(&mut db, &pending);
-
                 let Some(action) = action else {
                     debug!("Store action channel closed.");
                     break;
@@ -253,28 +254,48 @@ async fn run_loop(
                 trace!("Processing store action {action:?} …");
 
                 if let Err(e) = match action {
+                    // grave goods and last wills are stored in separate tables, so they do not
+                    // have to wait for pending values to be written, only for a pending clear,
+                    // since that also drops their tables
                     StoreAction::UpdateLastWill(client_id, last_will, tx) => {
+                        writer.apply_pending_clear();
                         update_timestamp = true;
-                        update_last_will(&mut db, client_id, last_will, tx)
+                        update_last_will(&mut writer.db, client_id, last_will, tx)
                     }
                     StoreAction::UpdateGraveGoods(client_id, grave_goods, tx) => {
+                        writer.apply_pending_clear();
                         update_timestamp = true;
-                        update_grave_goods(&mut db, client_id, grave_goods, tx)
+                        update_grave_goods(&mut writer.db, client_id, grave_goods, tx)
                     }
+                    // these must observe all changes made before them
                     StoreAction::Load(tx) => {
-                        let _ = tx.send(load(&mut db, &config));
+                        update_timestamp |= writer.write_all();
+                        more_pending = false;
+                        let _ = tx.send(load(&mut writer.db, &config));
                         Ok(())
                     },
                     StoreAction::Flush(tx) => {
+                        update_timestamp |= writer.write_all();
+                        more_pending = false;
                         let _ = tx.send(());
                         Ok(())
                     }
                     StoreAction::UpdateTimestamp => {
-                        if !update_timestamp {
-                            continue;
+                        // the timestamp says that everything up to now has been written, so it is
+                        // only updated if all pending changes can be written right away, not
+                        // while there is a large backlog
+                        if writer.unwritten() <= MAX_BATCH_SIZE {
+                            update_timestamp |= writer.write_all();
+                            more_pending = false;
+                            if update_timestamp {
+                                update_timestamp = false;
+                                update_timestamp_file(&timestamp_file_path)
+                            } else {
+                                Ok(())
+                            }
+                        } else {
+                            Ok(())
                         }
-                        update_timestamp = false;
-                        update_timestamp_file(&timestamp_file_path)
                     }
                 } {
                     error!("Error in SQLite persistence: {e}");
@@ -282,38 +303,120 @@ async fn run_loop(
 
                 trace!("Store action processed.");
             }
+            // if there is a backlog, keep writing without waiting for the next tick
+            _ = async {}, if more_pending => {
+                let (written, more) = writer.write_batch(MAX_BATCH_SIZE);
+                update_timestamp |= written;
+                more_pending = more;
+            }
+            _ = interval.tick(), if !more_pending => {
+                let (written, more) = writer.write_batch(MAX_BATCH_SIZE);
+                update_timestamp |= written;
+                more_pending = more;
+            }
         }
     }
 }
 
-/// Writes all pending value changes in a single transaction. Returns whether anything was written.
-fn flush_pending_writes(db: &mut SqliTrie, pending: &SharedPendingWrites) -> bool {
-    let PendingWrites { clear, values } = mem::take(&mut *lock(pending));
+type Backlog = std::vec::IntoIter<(Key, Option<ValueEntry>)>;
 
-    if !clear && values.is_empty() {
-        return false;
-    }
+/// Writes pending value changes to the database in batches of limited size.
+struct Writer {
+    db: SqliTrie,
+    pending: SharedPendingWrites,
+    /// changes taken from `pending` that have not been written yet; they are taken all at once,
+    /// so the lock on `pending` is only ever held briefly
+    backlog: Backlog,
+}
 
-    if clear && let Err(e) = db.clear() {
-        error!("Error clearing SQLite database: {e}");
-    }
-
-    if !values.is_empty() {
-        trace!("Writing {} pending value(s) …", values.len());
-        if let Err(e) = db.with_transaction(|db| {
-            for (key, value) in values {
-                match value {
-                    Some(value) => db.insert(&key, value)?,
-                    None => _ = db.delete(&key)?,
-                }
-            }
-            Ok(())
-        }) {
-            error!("Error writing values to SQLite: {e}");
+impl Writer {
+    fn new(db: SqliTrie, pending: SharedPendingWrites) -> Self {
+        Self {
+            db,
+            pending,
+            backlog: Vec::new().into_iter(),
         }
     }
 
-    true
+    /// The number of value changes that have not been written yet.
+    fn unwritten(&self) -> usize {
+        self.backlog.len() + lock(&self.pending).values.len()
+    }
+
+    /// Clears the database if a clear is pending, without writing any pending values.
+    fn apply_pending_clear(&mut self) {
+        let clear = mem::take(&mut lock(&self.pending).clear);
+        if clear {
+            self.clear();
+        }
+    }
+
+    fn clear(&mut self) {
+        // everything in the backlog was changed before the clear
+        self.backlog = Vec::new().into_iter();
+        if let Err(e) = self.db.clear() {
+            error!("Error clearing SQLite database: {e}");
+        }
+    }
+
+    /// Writes all unwritten value changes. Returns whether anything was written.
+    fn write_all(&mut self) -> bool {
+        let mut written = false;
+        loop {
+            let (w, more) = self.write_batch(MAX_BATCH_SIZE);
+            written |= w;
+            if !more {
+                return written;
+            }
+        }
+    }
+
+    /// Writes up to `max_values` value changes in a single transaction (after clearing the
+    /// database, if a clear is pending). Returns whether anything was written and whether there
+    /// are more unwritten changes.
+    fn write_batch(&mut self, max_values: usize) -> (bool, bool) {
+        let (clear, taken) = {
+            let mut pending = lock(&self.pending);
+            let clear = mem::take(&mut pending.clear);
+            let taken = if clear || self.backlog.len() == 0 {
+                Some(mem::take(&mut pending.values))
+            } else {
+                None
+            };
+            (clear, taken)
+        };
+
+        if clear {
+            self.clear();
+        }
+        if let Some(taken) = taken {
+            let mut backlog = taken.into_iter().collect::<Vec<_>>();
+            // writing keys in order is a lot faster than writing them in the random order of the
+            // hash map, since neighbouring keys share their ancestor nodes and database pages
+            backlog.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+            self.backlog = backlog.into_iter();
+        }
+
+        let batch: Vec<_> = self.backlog.by_ref().take(max_values).collect();
+        let written = clear || !batch.is_empty();
+
+        if !batch.is_empty() {
+            trace!("Writing {} pending value(s) …", batch.len());
+            if let Err(e) = self.db.with_transaction(|db| {
+                for (key, value) in batch {
+                    match value {
+                        Some(value) => db.insert(&key, value)?,
+                        None => _ = db.delete(&key)?,
+                    }
+                }
+                Ok(())
+            }) {
+                error!("Error writing values to SQLite: {e}");
+            }
+        }
+
+        (written, self.unwritten() > 0)
+    }
 }
 
 fn update_timestamp_file(
@@ -478,6 +581,145 @@ mod test {
     async fn flush(store: &mut PersistentSQLiteStore, config: &Config) {
         let mut wb = Worterbuch::with_config(config.clone());
         store.flush(&mut wb).await.unwrap();
+    }
+
+    fn temp_writer(name: &str) -> (Writer, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "worterbuch-sqlite-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = SqliTrie::open(dir.join("worterbuch.sqlite.db")).unwrap();
+        (Writer::new(db, SharedPendingWrites::default()), dir)
+    }
+
+    fn load_values(writer: &mut Writer) -> HashMap<String, ValueEntry> {
+        let mut values = HashMap::new();
+        writer
+            .db
+            .load(|path, value| {
+                values.insert(path.join("/"), value);
+                Ok(())
+            })
+            .unwrap();
+        values
+    }
+
+    #[test]
+    fn pending_writes_are_written_in_bounded_batches() {
+        let (mut writer, dir) = temp_writer("batches");
+        {
+            let mut p = lock(&writer.pending);
+            p.clear = true;
+            for i in 0..25 {
+                p.values.insert(format!("test/{i}"), Some(plain(json!(i))));
+            }
+        }
+
+        assert_eq!(writer.write_batch(10), (true, true));
+        assert!(!lock(&writer.pending).clear);
+        assert_eq!(writer.unwritten(), 15);
+        // values changed after being taken from the pending writes are written again
+        lock(&writer.pending)
+            .values
+            .insert("test/0".to_owned(), Some(plain(json!("updated"))));
+        assert_eq!(writer.unwritten(), 16);
+        assert_eq!(writer.write_batch(10), (true, true));
+        assert_eq!(writer.write_batch(10), (true, true));
+        assert_eq!(writer.write_batch(10), (true, false));
+        assert_eq!(writer.write_batch(10), (false, false));
+
+        let values = load_values(&mut writer);
+        assert_eq!(values.len(), 25);
+        assert_eq!(values["test/0"], plain(json!("updated")));
+        assert_eq!(values["test/24"], plain(json!(24)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_clear_discards_backlog() {
+        let (mut writer, dir) = temp_writer("clear-backlog");
+        {
+            let mut p = lock(&writer.pending);
+            for i in 0..25 {
+                p.values.insert(format!("old/{i}"), Some(plain(json!(i))));
+            }
+        }
+        assert_eq!(writer.write_batch(10), (true, true));
+        {
+            let mut p = lock(&writer.pending);
+            p.clear = true;
+            p.values.clear();
+            p.values.insert("new/a".to_owned(), Some(plain(json!(1))));
+        }
+        writer.apply_pending_clear();
+        assert_eq!(writer.unwritten(), 1);
+        assert!(writer.write_all());
+
+        let values = load_values(&mut writer);
+        assert_eq!(values.len(), 1);
+        assert_eq!(values["new/a"], plain(json!(1)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn large_backlog_is_written_completely() {
+        let (mut store, config) = start("large-backlog").await;
+
+        let total = 5 * MAX_BATCH_SIZE + 7;
+        {
+            let mut p = lock(&store.pending);
+            for i in 0..total {
+                p.values.insert(format!("test/{i}"), Some(plain(json!(i))));
+            }
+        }
+        let client_id = uuid::Uuid::new_v4();
+        store
+            .update_grave_goods(client_id, Some(vec!["unrelated/#".to_owned()]))
+            .await
+            .unwrap();
+
+        flush(&mut store, &config).await;
+        assert!(lock(&store.pending).values.is_empty());
+        let wb = store.load(&config).await.unwrap();
+        assert_eq!(
+            wb.get(&format!("test/{}", total - 1)).unwrap(),
+            json!(total - 1)
+        );
+        assert_eq!(wb.get(&"test/0".to_owned()).unwrap(), json!(0));
+    }
+
+    #[tokio::test]
+    async fn grave_goods_written_after_clear_survive_it() {
+        let (mut store, config) = start("grave-goods-clear").await;
+
+        // persisted grave goods are applied when loading (as after a crash), i.e. matching keys
+        // are deleted
+        let old_client = uuid::Uuid::new_v4();
+        store
+            .update_grave_goods(old_client, Some(vec!["old/#".to_owned()]))
+            .await
+            .unwrap();
+        store.clear().await.unwrap();
+        let new_client = uuid::Uuid::new_v4();
+        store
+            .update_grave_goods(new_client, Some(vec!["new/#".to_owned()]))
+            .await
+            .unwrap();
+        let old = "old/a".to_owned();
+        let new = "new/a".to_owned();
+        store.update_value(&old, &plain(json!(1))).await.unwrap();
+        store.update_value(&new, &plain(json!(1))).await.unwrap();
+        flush(&mut store, &config).await;
+
+        let wb = store.load(&config).await.unwrap();
+        // the old client's grave goods were dropped by the clear
+        assert_eq!(wb.get(&old).unwrap(), json!(1));
+        // the new client's grave goods were written after the clear and survived it
+        assert!(wb.get(&new).is_err());
     }
 
     #[tokio::test]

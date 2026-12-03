@@ -2128,7 +2128,7 @@ impl Worterbuch {
     }
 
     #[instrument(level=Level::TRACE, skip(self))]
-    fn grave_goods(&self) -> HashMap<ClientId, GraveGoods> {
+    pub(crate) fn grave_goods(&self) -> HashMap<ClientId, GraveGoods> {
         let pattern = topic!(
             SYSTEM_TOPIC_ROOT,
             SYSTEM_TOPIC_CLIENTS,
