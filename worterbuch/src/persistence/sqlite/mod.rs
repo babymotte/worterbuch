@@ -33,7 +33,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     runtime, select,
@@ -41,7 +41,7 @@ use tokio::{
     time::MissedTickBehavior,
 };
 use tosub::Subsystem;
-use tracing::{debug, error, info, trace};
+use tracing::{debug, error, info, trace, warn};
 use worterbuch_common::{
     ClientId, KeySegment, ValueEntry, parse_segments,
     protocol::v1::{GraveGoods, Key, KeyValuePair, LastWill},
@@ -49,6 +49,10 @@ use worterbuch_common::{
 
 /// How often pending value changes are written to the database.
 const FLUSH_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Writing pending changes for longer than this is logged as a warning, since actions sent to the
+/// SQLite thread (e.g. a flush) have to wait for it.
+const SLOW_FLUSH_THRESHOLD: Duration = Duration::from_secs(1);
 
 /// Actions that are sent to the SQLite thread. Value, last will and grave goods changes are not
 /// sent as actions but collected in [`PendingWrites`].
@@ -299,12 +303,14 @@ fn flush_pending_writes(db: &mut SqliTrie, pending: &SharedPendingWrites) -> boo
     }
 
     if has_changes {
+        let count = values.len() + last_wills.len() + grave_goods.len();
         trace!(
             "Writing {} pending value(s), {} last will(s) and {} grave goods …",
             values.len(),
             last_wills.len(),
             grave_goods.len()
         );
+        let start = Instant::now();
         if let Err(e) = db.with_transaction(|db| {
             for (key, value) in values {
                 match value {
@@ -328,6 +334,10 @@ fn flush_pending_writes(db: &mut SqliTrie, pending: &SharedPendingWrites) -> boo
             Ok(())
         }) {
             error!("Error writing pending changes to SQLite: {e}");
+        }
+        let elapsed = start.elapsed();
+        if elapsed > SLOW_FLUSH_THRESHOLD {
+            warn!("Writing {count} pending change(s) to SQLite took {elapsed:?}");
         }
     }
 
