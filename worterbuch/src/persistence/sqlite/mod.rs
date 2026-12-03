@@ -584,10 +584,8 @@ mod test {
     }
 
     fn temp_writer(name: &str) -> (Writer, PathBuf) {
-        let dir = std::env::temp_dir().join(format!(
-            "worterbuch-sqlite-{name}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("worterbuch-sqlite-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db = SqliTrie::open(dir.join("worterbuch.sqlite.db")).unwrap();
