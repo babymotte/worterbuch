@@ -43,7 +43,7 @@ pub async fn run_udp_check(
         .wrap_err("UDP check address is not a valid socket address")?
         .collect();
 
-    let mut socket = init_socket(config)
+    let socket = init_socket(config)
         .await
         .wrap_err("failed to create raft UDP socket")?;
 
@@ -51,12 +51,15 @@ pub async fn run_udp_check(
 
     let mut interval = tokio::time::interval(Duration::from_secs(1));
 
+    // Random per-run base so that only pings sent by *this* check run are accepted
+    // (a heartbeat/vote of the peer or a ping of a previous container run must not pass the check).
+    let base = rand::random::<u32>() as usize;
     let mut counter = 0;
 
     while_select! {
         _ = subsys.shutdown_requested() => break,
         _ = interval.tick() => {
-            send_ping(&mut socket, counter, &udp_check_address).await.wrap_err("failed to send ping")?;
+            send_ping(base, counter, &udp_check_address).await.wrap_err("failed to send ping")?;
             counter += 1;
             ControlFlow::Continue(())
         },
@@ -66,22 +69,38 @@ pub async fn run_udp_check(
     Ok(())
 }
 
-async fn send_ping(
-    socket: &mut tokio::net::UdpSocket,
-    counter: usize,
-    addrs: &[SocketAddr],
-) -> miette::Result<()> {
+async fn send_ping(base: usize, counter: usize, addrs: &[SocketAddr]) -> miette::Result<()> {
     let max = 60;
     if counter > max {
         bail!("Max ping attempts ({max}) exceeded.");
     }
 
-    let msg = PeerMessage::Ping(Ping(counter));
+    let msg = PeerMessage::Ping(Ping(base.wrapping_add(counter)));
     let msg = json!(msg).to_string();
 
     for addr in addrs {
-        info!("Sending ping message '{}' to {} …", msg, addr);
-        socket
+        // Send every ping from a fresh ephemeral socket. Sending from the raft socket reuses the
+        // same 5-tuple (pod-ip:raft -> node-ip:node-port) on every attempt and across container
+        // restarts (same pod IP); with pings every second a stale UDP conntrack/DNAT entry (e.g.
+        // pointing to a previous endpoint) never expires and all pings get lost. A new source
+        // port forces a fresh conntrack lookup per attempt. Replies are not needed: the ping is
+        // expected to arrive at our own raft socket via the node port.
+        let bind_addr: SocketAddr = if addr.is_ipv4() {
+            SocketAddr::from(([0, 0, 0, 0], 0))
+        } else {
+            SocketAddr::from(([0u16; 8], 0))
+        };
+        let sender = tokio::net::UdpSocket::bind(bind_addr)
+            .await
+            .into_diagnostic()
+            .wrap_err("failed to bind ephemeral UDP socket for ping")?;
+        info!(
+            "Sending ping message '{}' from {} to {} …",
+            msg,
+            sender.local_addr().expect("no local address"),
+            addr
+        );
+        sender
             .send_to(msg.as_bytes(), addr)
             .await
             .into_diagnostic()
