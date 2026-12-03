@@ -50,11 +50,9 @@ use worterbuch_common::{
 /// How often pending value changes are written to the database.
 const FLUSH_INTERVAL: Duration = Duration::from_millis(10);
 
-/// Actions that are sent to the SQLite thread. Value changes are not sent as actions but
-/// collected in [`PendingWrites`].
+/// Actions that are sent to the SQLite thread. Value, last will and grave goods changes are not
+/// sent as actions but collected in [`PendingWrites`].
 enum StoreAction {
-    UpdateLastWill(ClientId, Option<LastWill>, oneshot::Sender<()>),
-    UpdateGraveGoods(ClientId, Option<GraveGoods>, oneshot::Sender<()>),
     Load(oneshot::Sender<PersistenceResult<Worterbuch>>),
     Flush(oneshot::Sender<()>),
     UpdateTimestamp,
@@ -63,12 +61,6 @@ enum StoreAction {
 impl fmt::Debug for StoreAction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            StoreAction::UpdateLastWill(client_id, ..) => {
-                f.debug_tuple("UpdateLastWill").field(client_id).finish()
-            }
-            StoreAction::UpdateGraveGoods(client_id, ..) => {
-                f.debug_tuple("UpdateGraveGoods").field(client_id).finish()
-            }
             StoreAction::Load(_) => f.debug_tuple("Load").finish(),
             StoreAction::Flush(_) => f.debug_tuple("Flush").finish(),
             StoreAction::UpdateTimestamp => f.debug_tuple("UpdateTimestamp").finish(),
@@ -76,15 +68,26 @@ impl fmt::Debug for StoreAction {
     }
 }
 
-/// Value changes that have not been written to the database yet. Changes to the same key are
-/// coalesced, so only the latest one is written. This keeps the cost of a write in the core
-/// system independent of the database and bounds memory by the number of distinct keys.
+/// Changes that have not been written to the database yet. Changes to the same key (or to the
+/// same client's last will / grave goods) are coalesced, so only the latest one is written. This
+/// keeps the cost of a write in the core system independent of the database and bounds memory by
+/// the number of distinct keys and clients.
 #[derive(Default)]
 struct PendingWrites {
-    /// whether the database needs to be cleared before writing `values`
+    /// whether the database needs to be cleared before writing the pending changes
     clear: bool,
     /// `None` means the key was deleted
     values: HashMap<Key, Option<ValueEntry>>,
+    /// `None` means the last will was removed
+    last_wills: HashMap<ClientId, Option<LastWill>>,
+    /// `None` means the grave goods were removed
+    grave_goods: HashMap<ClientId, Option<GraveGoods>>,
+}
+
+impl PendingWrites {
+    fn is_empty(&self) -> bool {
+        self.values.is_empty() && self.last_wills.is_empty() && self.grave_goods.is_empty()
+    }
 }
 
 type SharedPendingWrites = Arc<Mutex<PendingWrites>>;
@@ -157,12 +160,11 @@ impl PersistentStorage for PersistentSQLiteStore {
         client_id: ClientId,
         grave_goods: Option<GraveGoods>,
     ) -> PersistenceResult<()> {
-        let (tx, rx) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(StoreAction::UpdateGraveGoods(client_id, grave_goods, tx))
-            .await;
-        rx.await?;
+        // must not wait for the SQLite thread: it may be busy writing a large backlog of values
+        // (e.g. after an initial cluster sync) and the caller may be a cluster follower's main loop
+        lock(&self.pending)
+            .grave_goods
+            .insert(client_id, grave_goods);
         Ok(())
     }
 
@@ -171,12 +173,8 @@ impl PersistentStorage for PersistentSQLiteStore {
         client_id: ClientId,
         last_will: Option<LastWill>,
     ) -> PersistenceResult<()> {
-        let (tx, rx) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(StoreAction::UpdateLastWill(client_id, last_will, tx))
-            .await;
-        rx.await?;
+        // see update_grave_goods
+        lock(&self.pending).last_wills.insert(client_id, last_will);
         Ok(())
     }
 
@@ -203,6 +201,8 @@ impl PersistentStorage for PersistentSQLiteStore {
         let mut pending = lock(&self.pending);
         // anything written before the clear is obsolete
         pending.values.clear();
+        pending.last_wills.clear();
+        pending.grave_goods.clear();
         pending.clear = true;
         Ok(())
     }
@@ -253,14 +253,6 @@ async fn run_loop(
                 trace!("Processing store action {action:?} …");
 
                 if let Err(e) = match action {
-                    StoreAction::UpdateLastWill(client_id, last_will, tx) => {
-                        update_timestamp = true;
-                        update_last_will(&mut db, client_id, last_will, tx)
-                    }
-                    StoreAction::UpdateGraveGoods(client_id, grave_goods, tx) => {
-                        update_timestamp = true;
-                        update_grave_goods(&mut db, client_id, grave_goods, tx)
-                    }
                     StoreAction::Load(tx) => {
                         let _ = tx.send(load(&mut db, &config));
                         Ok(())
@@ -286,20 +278,33 @@ async fn run_loop(
     }
 }
 
-/// Writes all pending value changes in a single transaction. Returns whether anything was written.
+/// Writes all pending changes in a single transaction. Returns whether anything was written.
 fn flush_pending_writes(db: &mut SqliTrie, pending: &SharedPendingWrites) -> bool {
-    let PendingWrites { clear, values } = mem::take(&mut *lock(pending));
+    let pending = mem::take(&mut *lock(pending));
 
-    if !clear && values.is_empty() {
+    if !pending.clear && pending.is_empty() {
         return false;
     }
+
+    let has_changes = !pending.is_empty();
+    let PendingWrites {
+        clear,
+        values,
+        last_wills,
+        grave_goods,
+    } = pending;
 
     if clear && let Err(e) = db.clear() {
         error!("Error clearing SQLite database: {e}");
     }
 
-    if !values.is_empty() {
-        trace!("Writing {} pending value(s) …", values.len());
+    if has_changes {
+        trace!(
+            "Writing {} pending value(s), {} last will(s) and {} grave goods …",
+            values.len(),
+            last_wills.len(),
+            grave_goods.len()
+        );
         if let Err(e) = db.with_transaction(|db| {
             for (key, value) in values {
                 match value {
@@ -307,9 +312,22 @@ fn flush_pending_writes(db: &mut SqliTrie, pending: &SharedPendingWrites) -> boo
                     None => _ = db.delete(&key)?,
                 }
             }
+            // errors are logged per client, so they do not roll back the values written above
+            for (client_id, last_will) in last_wills {
+                trace!("Updating last will of client {client_id}={last_will:?}");
+                if let Err(e) = db.insert_last_will(client_id, last_will) {
+                    error!("Error writing last will of client {client_id} to SQLite: {e}");
+                }
+            }
+            for (client_id, grave_goods) in grave_goods {
+                trace!("Updating grave goods of client {client_id}={grave_goods:?}");
+                if let Err(e) = db.insert_grave_goods(client_id, grave_goods) {
+                    error!("Error writing grave goods of client {client_id} to SQLite: {e}");
+                }
+            }
             Ok(())
         }) {
-            error!("Error writing values to SQLite: {e}");
+            error!("Error writing pending changes to SQLite: {e}");
         }
     }
 
@@ -326,30 +344,6 @@ fn update_timestamp_file(
     if let Err(e) = fs::File::create(timestamp_file_path) {
         error!("Failed to update timestamp file: {e}");
     }
-    Ok(())
-}
-
-fn update_last_will(
-    db: &mut SqliTrie,
-    client_id: ClientId,
-    last_will: Option<LastWill>,
-    tx: oneshot::Sender<()>,
-) -> PersistenceResult<()> {
-    trace!("Updating last will of client {client_id}={last_will:?}");
-
-    db.insert_last_will(client_id, last_will, tx)?;
-    Ok(())
-}
-
-fn update_grave_goods(
-    db: &mut SqliTrie,
-    client_id: ClientId,
-    grave_goods: Option<GraveGoods>,
-    tx: oneshot::Sender<()>,
-) -> PersistenceResult<()> {
-    trace!("Updating grave goods of client {client_id}={grave_goods:?}");
-
-    db.insert_grave_goods(client_id, grave_goods, tx)?;
     Ok(())
 }
 
@@ -523,5 +517,68 @@ mod test {
         let wb = store.load(&config).await.unwrap();
         assert_eq!(wb.get(&x).unwrap(), json!(3));
         assert!(wb.get(&y).is_err());
+    }
+
+    #[tokio::test]
+    async fn last_wills_and_grave_goods_are_collected_and_persisted() {
+        let (mut store, config) = start("last-will").await;
+
+        let gone = "test/gone".to_owned();
+        let will = "test/will".to_owned();
+        let withdrawn = "test/withdrawn".to_owned();
+        store.update_value(&gone, &plain(json!(1))).await.unwrap();
+        flush(&mut store, &config).await;
+
+        let client = uuid::Uuid::new_v4();
+        let other_client = uuid::Uuid::new_v4();
+        let last_will = |key: &str| {
+            Some(vec![KeyValuePair {
+                key: key.to_owned(),
+                value: json!(5),
+            }])
+        };
+        store
+            .update_grave_goods(client, Some(vec![gone.clone()]))
+            .await
+            .unwrap();
+        store
+            .update_last_will(client, last_will(&will))
+            .await
+            .unwrap();
+        store
+            .update_last_will(other_client, last_will(&withdrawn))
+            .await
+            .unwrap();
+        store.update_last_will(other_client, None).await.unwrap();
+        flush(&mut store, &config).await;
+        assert!(lock(&store.pending).is_empty());
+
+        // loading applies the persisted grave goods and last wills
+        let wb = store.load(&config).await.unwrap();
+        assert!(wb.get(&gone).is_err());
+        assert_eq!(wb.get(&will).unwrap(), json!(5));
+        assert!(wb.get(&withdrawn).is_err());
+    }
+
+    #[tokio::test]
+    async fn clear_discards_pending_last_wills() {
+        let (mut store, config) = start("clear-last-will").await;
+
+        let will = "test/will".to_owned();
+        store
+            .update_last_will(
+                uuid::Uuid::new_v4(),
+                Some(vec![KeyValuePair {
+                    key: will.clone(),
+                    value: json!(1),
+                }]),
+            )
+            .await
+            .unwrap();
+        store.clear().await.unwrap();
+        flush(&mut store, &config).await;
+
+        let wb = store.load(&config).await.unwrap();
+        assert!(wb.get(&will).is_err());
     }
 }

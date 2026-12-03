@@ -21,7 +21,6 @@ use crate::{persistence::error::PersistenceResult, store::StoreNode};
 use hashbrown::HashMap;
 use rusqlite::{Connection, params};
 use std::{io, path::Path};
-use tokio::sync::oneshot;
 use tracing::trace;
 use worterbuch_common::{ValueEntry, protocol::v1::KeyValuePair};
 
@@ -409,7 +408,6 @@ impl SqliTrie {
         &self,
         client_id: uuid::Uuid,
         last_will: Option<Vec<KeyValuePair>>,
-        tx: oneshot::Sender<()>,
     ) -> PersistenceResult<()> {
         let client_id = client_id.to_string();
 
@@ -426,7 +424,6 @@ impl SqliTrie {
                 .execute(params![client_id])?;
         }
 
-        let _ = tx.send(());
         Ok(())
     }
 
@@ -434,7 +431,6 @@ impl SqliTrie {
         &self,
         client_id: uuid::Uuid,
         grave_goods: Option<Vec<String>>,
-        tx: oneshot::Sender<()>,
     ) -> PersistenceResult<()> {
         let client_id = client_id.to_string();
 
@@ -451,7 +447,6 @@ impl SqliTrie {
                 .execute(params![client_id])?;
         }
 
-        let _ = tx.send(());
         Ok(())
     }
 
