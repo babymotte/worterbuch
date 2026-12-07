@@ -50,7 +50,7 @@ ENV WORTERBUCH_TCP_SERVER_PORT=9090
 ENV WORTERBUCH_SINGLE_THREADED=false
 ENV WORTERBUCH_WEBAPP=false
 ENV WORTERBUCH_CHANNEL_BUFFER_SIZE=100000
-ENV MALLOC_CONF=thp:always,metadata_thp:always,prof:true,prof_active:true,lg_prof_sample:19,lg_prof_interval:-1,prof_gdump:false,prof_leak:true,prof_final:true,prof_prefix:/profiling/jeprof
+ENV MALLOC_CONF=thp:always,metadata_thp:always,prof:true,prof_active:true,lg_prof_sample:19,lg_prof_interval:-1,prof_gdump:false,prof_leak:true,prof_final:false,prof_prefix:/profiling/jeprof
 VOLUME [ "/data" ]
 VOLUME [ "/profiling" ]
 ENTRYPOINT ["/usr/local/bin/worterbuch"]
