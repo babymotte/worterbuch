@@ -17,7 +17,7 @@
 
 use super::config::Config;
 use crate::{
-    Heartbeat, PeerInfo, PeerMessage, Vote,
+    Heartbeat, MAX_PEER_MESSAGE_SIZE, PeerInfo, PeerMessage, Vote,
     config::Peers,
     utils::{listen, send_heartbeat_requests},
 };
@@ -55,7 +55,7 @@ pub async fn lead(
 
     proc_manager.restart(cmd(config)).await;
 
-    let mut buf = [0u8; 65507];
+    let mut buf = [0u8; MAX_PEER_MESSAGE_SIZE];
 
     let mut heartbeat_interval = interval(config.heartbeat_interval);
     let mut heartbeat_responses = HashMap::new();

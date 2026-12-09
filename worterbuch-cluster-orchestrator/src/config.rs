@@ -16,7 +16,7 @@
  */
 
 use super::PeerInfo;
-use crate::{Priority, load_millis_since_active};
+use crate::{MAX_PEER_MESSAGE_SIZE, PeerMessage, Priority, load_millis_since_active};
 use clap::Parser;
 use miette::{Context, IntoDiagnostic, Result, bail, miette};
 use serde::Deserialize;
@@ -47,6 +47,14 @@ impl TryFrom<&RawPeerInfo> for PeerInfo {
     type Error = miette::Error;
 
     fn try_from(value: &RawPeerInfo) -> std::result::Result<Self, Self::Error> {
+        let max_message_size = PeerMessage::max_size_for(&value.node_id);
+        if max_message_size >= MAX_PEER_MESSAGE_SIZE {
+            bail!(
+                "node ID '{}' is too long: its messages could be up to {max_message_size} bytes, but must be smaller than {MAX_PEER_MESSAGE_SIZE}",
+                value.node_id
+            );
+        }
+
         let addrs: Vec<SocketAddr> = format!("{}:{}", value.address, value.raft_port)
             .to_socket_addrs()
             .into_diagnostic()

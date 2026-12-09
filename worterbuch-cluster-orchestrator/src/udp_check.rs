@@ -16,8 +16,9 @@
  */
 
 use crate::{
-    PeerMessage, Ping,
+    MAX_PEER_MESSAGE_SIZE, PeerMessage, Ping,
     config::{self},
+    possibly_truncated,
     socket::init_socket,
 };
 use miette::{Context, IntoDiagnostic, bail};
@@ -47,7 +48,7 @@ pub async fn run_udp_check(
         .await
         .wrap_err("failed to create raft UDP socket")?;
 
-    let mut buf = [0u8; 65507];
+    let mut buf = [0u8; MAX_PEER_MESSAGE_SIZE];
 
     let mut interval = tokio::time::interval(Duration::from_secs(1));
 
@@ -114,6 +115,10 @@ async fn receive_ping(received: io::Result<usize>, buf: &[u8]) -> miette::Result
     let received = received
         .into_diagnostic()
         .wrap_err("failed to received UDP message")?;
+    if possibly_truncated(received) {
+        warn!("received ping that does not fit into the receive buffer");
+        return Ok(ControlFlow::Continue(()));
+    }
     match serde_json::from_slice::<PeerMessage>(&buf[..received]) {
         Ok(msg) => {
             info!("Received peer message: {}", json!(msg));

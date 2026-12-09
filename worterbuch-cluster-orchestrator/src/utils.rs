@@ -16,7 +16,7 @@
  */
 
 use super::{HeartbeatRequest, PeerMessage, VoteRequest, VoteResponse, config::Config};
-use crate::config::Peers;
+use crate::{config::Peers, possibly_truncated};
 use miette::{Context, IntoDiagnostic, Result};
 use std::{future::Future, ops::ControlFlow};
 use tokio::net::UdpSocket;
@@ -129,6 +129,11 @@ where
         .wrap_err("error receiving peer message")?;
 
     if received == 0 {
+        return Ok(ControlFlow::Continue(()));
+    }
+
+    if possibly_truncated(received) {
+        warn!("Dropping peer message that does not fit into the receive buffer.");
         return Ok(ControlFlow::Continue(()));
     }
 

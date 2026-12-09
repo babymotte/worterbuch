@@ -42,12 +42,38 @@ use totils::CancelOn;
 use tracing::{debug, instrument};
 use worterbuch_orchestrator_common::stats::{StatsSender, start_stats_endpoint};
 
+/// Size of the buffers peer messages are received into. Peer messages are small JSON objects whose
+/// size mostly depends on the length of the node ID; the config is validated so that every
+/// message sent by a configured node fits (see [`PeerMessage::max_size_for`]). Larger datagrams
+/// are dropped.
+pub const MAX_PEER_MESSAGE_SIZE: usize = 1024;
+
+/// Returns `true` if a datagram of the given size filled the whole receive buffer and may thus
+/// have been truncated.
+pub fn possibly_truncated(received: usize) -> bool {
+    received >= MAX_PEER_MESSAGE_SIZE
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PeerMessage {
     Vote(Vote),
     Heartbeat(Heartbeat),
     Ping(Ping),
+}
+
+impl PeerMessage {
+    /// The size of the largest message the node with the given ID can send.
+    pub fn max_size_for(node_id: &str) -> usize {
+        // a vote request with the longest possible priority is the largest message
+        let msg = PeerMessage::Vote(Vote::Request(VoteRequest {
+            node_id: node_id.to_owned(),
+            priority: Priority(i64::MIN),
+        }));
+        serde_json::to_vec(&msg)
+            .expect("PeerMessage not serializeable")
+            .len()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,6 +259,39 @@ pub async fn load_millis_since_active(path: &Path) -> Option<i64> {
 mod lib_test {
 
     use super::*;
+
+    #[test]
+    fn max_message_size_covers_all_messages() {
+        let node_id = "x".repeat(100);
+        let max = PeerMessage::max_size_for(&node_id);
+        let messages = [
+            PeerMessage::Vote(Vote::Request(VoteRequest {
+                node_id: node_id.clone(),
+                priority: Priority(i64::MAX),
+            })),
+            PeerMessage::Vote(Vote::Response(VoteResponse {
+                node_id: node_id.clone(),
+            })),
+            PeerMessage::Heartbeat(Heartbeat::Request(HeartbeatRequest {
+                node_id: node_id.clone(),
+            })),
+            PeerMessage::Heartbeat(Heartbeat::Response(HeartbeatResponse {
+                node_id: node_id.clone(),
+            })),
+            PeerMessage::Ping(Ping(usize::MAX)),
+        ];
+        for msg in messages {
+            let size = serde_json::to_vec(&msg).expect("not serializeable").len();
+            assert!(size <= max, "{msg:?} is {size} bytes, max is {max}");
+        }
+    }
+
+    #[test]
+    fn typical_messages_fit_into_buffer() {
+        assert!(PeerMessage::max_size_for("worterbuch-10-240-1-51") < MAX_PEER_MESSAGE_SIZE);
+        assert!(PeerMessage::max_size_for(&"x".repeat(900)) < MAX_PEER_MESSAGE_SIZE);
+        assert!(PeerMessage::max_size_for(&"x".repeat(1000)) >= MAX_PEER_MESSAGE_SIZE);
+    }
 
     #[test]
     fn priorities_are_ordered_by_reverse_value() {

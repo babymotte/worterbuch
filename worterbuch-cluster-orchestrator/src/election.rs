@@ -17,8 +17,8 @@
 
 use super::config::Config;
 use crate::{
-    Heartbeat, HeartbeatRequest, PeerInfo, PeerMessage, Priority, Vote, VoteRequest, VoteResponse,
-    config::Peers, utils::support_vote,
+    Heartbeat, HeartbeatRequest, MAX_PEER_MESSAGE_SIZE, PeerInfo, PeerMessage, Priority, Vote,
+    VoteRequest, VoteResponse, config::Peers, possibly_truncated, utils::support_vote,
 };
 use miette::{Context, IntoDiagnostic, Result};
 use std::{ops::ControlFlow, pin::pin};
@@ -87,6 +87,11 @@ impl<'a> Election<'a> {
             return Ok(None);
         }
 
+        if possibly_truncated(received) {
+            warn!("Dropping peer message that does not fit into the receive buffer.");
+            return Ok(None);
+        }
+
         serde_json::from_slice(&buf[..received])
             .into_diagnostic()
             .wrap_err_with(|| {
@@ -102,7 +107,7 @@ impl<'a> Election<'a> {
         &mut self,
         peers_rx: &mut mpsc::Receiver<(Peers, PeerInfo, Option<usize>)>,
     ) -> Result<ElectionOutcome> {
-        let mut buf = [0u8; 65507];
+        let mut buf = [0u8; MAX_PEER_MESSAGE_SIZE];
 
         let mut counter: u64 = 0;
 
@@ -350,7 +355,7 @@ impl<'a> Election<'a> {
 
     #[instrument(skip(self), err)]
     async fn support_other_candidates(&self) -> Result<Option<ElectionOutcome>> {
-        let mut buf = [0u8; 65507];
+        let mut buf = [0u8; MAX_PEER_MESSAGE_SIZE];
 
         while let Some(msg) = self
             .recv_peer_msg(&mut buf)
@@ -436,7 +441,7 @@ impl<'a> Election<'a> {
         supported_vote: &VoteRequest,
     ) -> Result<Option<ElectionOutcome>> {
         let mut timeout = pin!(sleep(self.config.heartbeat_timeout()));
-        let mut buf = [0u8; 65507];
+        let mut buf = [0u8; MAX_PEER_MESSAGE_SIZE];
         loop {
             select! {
                 msg = self.recv_peer_msg(&mut buf) => if let Some(msg) = msg? {

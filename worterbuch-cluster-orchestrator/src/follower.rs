@@ -17,7 +17,7 @@
 
 use super::{PeerMessage, config::Config};
 use crate::{
-    Heartbeat, HeartbeatRequest, Vote,
+    Heartbeat, HeartbeatRequest, MAX_PEER_MESSAGE_SIZE, Vote,
     config::Peers,
     utils::{listen, send_heartbeat_response},
 };
@@ -51,7 +51,7 @@ pub async fn follow(
     };
     proc_manager.restart(cmd(leader_addr, config)).await;
 
-    let mut buf = [0u8; 65507];
+    let mut buf = [0u8; MAX_PEER_MESSAGE_SIZE];
 
     'outer: loop {
         let mut timeout = pin!(sleep(config.heartbeat_timeout()));
