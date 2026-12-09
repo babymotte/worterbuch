@@ -17,10 +17,11 @@ jobs:
     uses: ./.github/workflows/checks.yml
     secrets: inherit
 
-  # The builds run in parallel with the checks, nothing gets published unless
-  # both pass. They are split in two so the docker images only wait for the
-  # binaries they contain, not for the slow macOS builds.
+  # The builds only start once fmt, clippy and the tests (checks) have passed.
+  # They are split in two so the docker images only wait for the binaries they
+  # contain, not for the slow macOS builds.
   build-docker:
+    needs: checks
     uses: ./.github/workflows/build.yml
     with:
       upload: true
@@ -28,6 +29,7 @@ jobs:
     secrets: inherit
 
   build-rest:
+    needs: checks
     uses: ./.github/workflows/build.yml
     with:
       upload: true
