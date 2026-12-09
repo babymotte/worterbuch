@@ -32,6 +32,9 @@ jobs:
     with:
       upload: true
       variants: rest
+      # Windows/macOS only for final releases, not for pre-releases such as
+      # v1.7.0-rc.18 or v1.8.0-alpha.1 (a '-' in the tag means pre-release)
+      desktop: ${{ !contains(github.ref_name, '-') }}
     secrets: inherit
 
   publish:
@@ -100,6 +103,8 @@ jobs:
       - name: Lay out binaries per docker platform
         run: |
           set -euo pipefail
+          # unzip -d only creates the last path component
+          mkdir -p dist/linux/amd64 dist/linux/arm64 dist/linux/arm/v7
           unzip zips/worterbuch-x86_64-unknown-linux-gnu.zip -d dist/linux/amd64
           unzip zips/worterbuch-aarch64-unknown-linux-gnu.zip -d dist/linux/arm64
           unzip zips/worterbuch-armv7-unknown-linux-gnueabihf.zip -d dist/linux/arm/v7

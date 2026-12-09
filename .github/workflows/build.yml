@@ -12,6 +12,8 @@ name: Build
 # images as soon as the binaries they need exist, without waiting for the
 # (slow) macOS builds: it calls this workflow once with variants: docker and
 # once with variants: rest.
+# The Windows/macOS variants (job desktop) can be switched off with
+# desktop: false.
 
 on:
   workflow_call:
@@ -24,6 +26,10 @@ on:
         description: "Which variants to build: all, docker (the default-feature linux builds the docker images are made of) or rest (everything else)"
         type: string
         default: all
+      desktop:
+        description: Also build the Windows and macOS variants (part of 'rest')
+        type: boolean
+        default: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -136,52 +142,80 @@ jobs:
             image: ubuntu-24.04
             args: "--no-default-features --features=redb,sqlite"
             label: "embedded-"
+            ext: ""
           - target: x86_64-unknown-linux-gnu
             image: ubuntu-24.04
             args: "--features=commercial"
             label: "commercial-"
+            ext: ""
           - target: x86_64-unknown-linux-gnu
             image: ubuntu-24.04
             args: "--no-default-features --features=commercial,redb,sqlite"
             label: "embedded-commercial-"
+            ext: ""
           - target: aarch64-unknown-linux-gnu
             image: ubuntu-24.04-arm
             args: "--no-default-features --features=redb,sqlite"
             label: "embedded-"
+            ext: ""
           - target: aarch64-unknown-linux-gnu
             image: ubuntu-24.04-arm
             args: "--features=commercial"
             label: "commercial-"
+            ext: ""
           - target: aarch64-unknown-linux-gnu
             image: ubuntu-24.04-arm
             args: "--no-default-features --features=commercial,redb,sqlite"
             label: "embedded-commercial-"
+            ext: ""
           - target: armv7-unknown-linux-gnueabihf
             image: ubuntu-24.04
             cross: true
             args: "--no-default-features --features=redb,sqlite"
             label: "embedded-"
+            ext: ""
           - target: armv7-unknown-linux-gnueabihf
             image: ubuntu-24.04
             cross: true
             args: "--no-default-features --features=commercial,redb,sqlite"
             label: "embedded-commercial-"
+            ext: ""
           - target: arm-unknown-linux-gnueabihf
             image: ubuntu-24.04
             cross: true
             args: "--no-default-features --features=redb,sqlite"
             label: "embedded-"
+            ext: ""
+
+    steps: *steps
+
+  # Windows and macOS runners are expensive, so release.yml skips these for
+  # pre-releases (see the desktop input).
+  desktop:
+    name: build (${{ matrix.label }}${{ matrix.target }})
+    if: (inputs.variants == 'all' || inputs.variants == 'rest') && inputs.desktop
+    runs-on: ${{ matrix.image }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
           - target: x86_64-pc-windows-msvc
             image: windows-2022
+            cross: false
             ext: ".exe"
             args: "--no-default-features --features=redb,sqlite,telemetry"
             label: ""
           - target: aarch64-apple-darwin
             image: macos-15
+            cross: false
+            ext: ""
             args: "--no-default-features --features=redb,sqlite,telemetry"
             label: ""
           - target: x86_64-apple-darwin
             image: macos-15-intel
+            cross: false
+            ext: ""
             args: "--no-default-features --features=redb,sqlite,telemetry"
             label: ""
 

@@ -25,4 +25,8 @@ jobs:
   build:
     needs: checks
     uses: ./.github/workflows/build.yml
+    with:
+      # Windows/macOS release builds are too expensive to run on every push;
+      # platform specific code is still linted there by checks.yml
+      desktop: false
     secrets: inherit

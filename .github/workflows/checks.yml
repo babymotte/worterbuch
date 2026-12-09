@@ -1,6 +1,7 @@
 name: Checks
 
-# Reusable: format check, clippy and tests for every feature combination.
+# Reusable: format check, clippy and tests for every feature combination,
+# plus clippy on Windows and macOS.
 # Called by ci.yml (push to main / PRs) and release.yml (tags).
 
 on:
@@ -59,3 +60,39 @@ jobs:
           WORTERBUCH_LICENSE_PUBLIC_KEY: ${{ secrets.WORTERBUCH_TEST_LICENSE_PUBLIC_KEY }}
           WORTERBUCH_LICENSE_FILE: ./tests/license
         run: cargo test --locked ${{ matrix.args }}
+
+  # Catches platform specific (#[cfg(...)]) breakage on Windows and macOS
+  # without paying for full release builds there. Uses the feature set the
+  # Windows/macOS release binaries are built with (see build.yml).
+  platform-lint:
+    name: lint (${{ matrix.target }})
+    runs-on: ${{ matrix.image }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            image: windows-2022
+          - target: aarch64-apple-darwin
+            image: macos-15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install latest rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: lint-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run linter
+        env:
+          WORTERBUCH_LICENSE_PUBLIC_KEY: ${{ secrets.WORTERBUCH_TEST_LICENSE_PUBLIC_KEY }}
+        run: cargo clippy --locked --no-default-features --features=redb,sqlite,telemetry -- --deny warnings
