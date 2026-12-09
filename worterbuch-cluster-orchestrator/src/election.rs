@@ -25,7 +25,7 @@ use std::{ops::ControlFlow, pin::pin};
 use tokio::{net::UdpSocket, select, sync::mpsc, time::sleep};
 use tosub::Subsystem;
 use totils::CancelOn;
-use tracing::{Instrument, Level, debug, info, instrument, span, trace, warn};
+use tracing::{Instrument, Level, debug, error, info, instrument, span, trace, warn};
 
 enum ElectionRoundEvent {
     Timeout,
@@ -68,38 +68,41 @@ impl<'a> Election<'a> {
         }
     }
 
+    /// Receives the next valid peer message. Invalid datagrams (empty, too large or unparseable)
+    /// are logged and skipped. Returns `None` only if shutdown was requested.
     // #[instrument(skip(self, buf), level = "trace", err)]
     async fn recv_peer_msg(&self, buf: &mut [u8]) -> Result<Option<PeerMessage>> {
-        let Some(received) = self
-            .socket
-            .recv(buf)
-            .or_cancel_on(self.subsys.shutdown_requested())
-            .await
-        else {
-            return Ok(None);
-        };
+        loop {
+            let Some(received) = self
+                .socket
+                .recv(buf)
+                .or_cancel_on(self.subsys.shutdown_requested())
+                .await
+            else {
+                return Ok(None);
+            };
 
-        let received = received
-            .into_diagnostic()
-            .wrap_err("error receiving peer message")?;
+            let received = received
+                .into_diagnostic()
+                .wrap_err("error receiving peer message")?;
 
-        if received == 0 {
-            return Ok(None);
+            if received == 0 {
+                continue;
+            }
+
+            if possibly_truncated(received) {
+                warn!("Dropping peer message that does not fit into the receive buffer.");
+                continue;
+            }
+
+            match serde_json::from_slice(&buf[..received]) {
+                Ok(msg) => return Ok(Some(msg)),
+                Err(e) => {
+                    let msg = String::from_utf8_lossy(&buf[..received]).to_string();
+                    error!(msg, error = ?e, "Could not parse peer message");
+                }
+            }
         }
-
-        if possibly_truncated(received) {
-            warn!("Dropping peer message that does not fit into the receive buffer.");
-            return Ok(None);
-        }
-
-        serde_json::from_slice(&buf[..received])
-            .into_diagnostic()
-            .wrap_err_with(|| {
-                format!(
-                    "Could not parse peer message '{}'",
-                    String::from_utf8_lossy(&buf[..received])
-                )
-            })
     }
 
     // #[instrument(skip(self, peers_rx), err)]
