@@ -23,8 +23,9 @@ env:
     worterbuch
     worterbuch-cluster-orchestrator
     worterbuch-redundancy-orchestrator
-    wbdel wbget wbjson wbls wblssub wbpdel wbpget wbpls wbpsub
+    wbdel wbdiscover wbget wbjson wbls wblssub wbpdel wbpget wbpls wbpsub
     wbpub wbpubs wbset wbsets wbspub wbsub
+    wbtui
 
 jobs:
   build:
