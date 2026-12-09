@@ -6955,32 +6955,19 @@ dependencies = [
 name = "worterbuch-cluster-orchestrator"
 version = "1.7.0-rc.17"
 dependencies = [
- "axum",
  "clap",
  "dotenvy",
- "gethostname",
  "hashbrown 0.17.2",
  "miette",
- "opentelemetry",
- "opentelemetry-otlp",
- "opentelemetry-resource-detectors",
- "opentelemetry-semantic-conventions",
- "opentelemetry_sdk",
  "rand 0.10.4",
  "serde",
  "serde_json",
  "serde_yaml",
- "thiserror 2.0.21",
- "tikv-jemallocator",
  "tokio",
- "tokio-process-terminate",
  "tosub",
  "totils",
- "tower-http 0.7.1",
  "tracing",
- "tracing-opentelemetry",
- "tracing-subscriber",
- "worterbuch-common",
+ "worterbuch-orchestrator-common",
 ]
 
 [[package]]
@@ -7021,6 +7008,47 @@ dependencies = [
  "tracing-subscriber",
  "tungstenite 0.30.0",
  "uuid",
+]
+
+[[package]]
+name = "worterbuch-orchestrator-common"
+version = "1.7.0-rc.17"
+dependencies = [
+ "axum",
+ "miette",
+ "opentelemetry",
+ "opentelemetry-otlp",
+ "opentelemetry-resource-detectors",
+ "opentelemetry_sdk",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-process-terminate",
+ "tosub",
+ "totils",
+ "tower-http 0.7.1",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
+ "worterbuch-common",
+]
+
+[[package]]
+name = "worterbuch-redundancy-orchestrator"
+version = "1.7.0-rc.17"
+dependencies = [
+ "clap",
+ "dotenvy",
+ "miette",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tosub",
+ "totils",
+ "tracing",
+ "worterbuch-orchestrator-common",
 ]
 
 [[package]]

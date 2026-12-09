@@ -23,7 +23,7 @@ use thiserror::Error;
 use tracing_subscriber::{filter::ParseError, util::TryInitError};
 
 #[derive(Error, Debug, Diagnostic)]
-pub enum WorterbuchClusterOrchestratorError {
+pub enum OrchestratorError {
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
     #[error("YAML parse error: {0}")]
@@ -36,11 +36,11 @@ pub enum WorterbuchClusterOrchestratorError {
     Parse(#[from] ParseError),
 }
 
-impl IntoResponse for WorterbuchClusterOrchestratorError {
+impl IntoResponse for OrchestratorError {
     // TODO differentiate between error causes
     fn into_response(self) -> axum::response::Response {
         (StatusCode::INTERNAL_SERVER_ERROR, format!("{self}")).into_response()
     }
 }
 
-pub type WorterbuchClusterOrchestratorResult<T> = Result<T, WorterbuchClusterOrchestratorError>;
+pub type OrchestratorResult<T> = Result<T, OrchestratorError>;

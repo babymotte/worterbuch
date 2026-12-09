@@ -1,0 +1,12 @@
+Worterbuch is running as a redundant pair (worterbuch-primary, worterbuch-secondary).
+
+Clients connect through the service worterbuch-leader, which only routes to the current leader.
+{{- if .Values.ingress.enabled }}
+{{- range .Values.ingress.hosts }}
+  http{{ if $.Values.ingress.tls }}s{{ end }}://{{ .host }}
+{{- end }}
+{{- end }}
+
+Check which instance is leading:
+  kubectl --namespace {{ .Release.Namespace }} get pods -l app.kubernetes.io/part-of={{ include "worterbuch.fullname" . }}
+(the leader is READY 1/1, the follower 0/1)

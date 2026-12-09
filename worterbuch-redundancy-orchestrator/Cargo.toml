@@ -1,0 +1,43 @@
+[package]
+name = "worterbuch-redundancy-orchestrator"
+version = "1.7.0-rc.17"
+edition = "2024"
+authors = ["Michael Bachmann <mbachmann@bbmsoft.net>"]
+description = "An orchestrator for running Wörterbuch as a redundant pair of one primary and one secondary instance."
+repository = "https://github.com/babymotte/worterbuch"
+readme = "README.md"
+license = "AGPL-3.0-or-later"
+keywords = ["message", "broker", "data", "base", "pubsub"]
+categories = ["database-implementations"]
+
+[features]
+jemalloc = ["worterbuch-orchestrator-common/jemalloc"]
+default = ["jemalloc"]
+
+[dependencies]
+clap = { workspace = true, features = ["derive", "env"] }
+dotenvy = { workspace = true }
+miette = { workspace = true, features = ["fancy"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = [
+    "rt-multi-thread",
+    "macros",
+    "tracing",
+    "net",
+    "io-util",
+    "sync",
+    "time",
+] }
+tosub = { workspace = true }
+totils = { workspace = true }
+tracing = { workspace = true }
+worterbuch-orchestrator-common = { workspace = true }
+
+[lints.rust]
+# unsafe_code = "forbid"
+
+[lints.clippy]
+all = "deny"
+enum_glob_use = "deny"
+unwrap_used = "deny"

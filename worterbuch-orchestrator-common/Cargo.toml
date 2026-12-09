@@ -1,0 +1,52 @@
+[package]
+name = "worterbuch-orchestrator-common"
+version = "1.7.0-rc.17"
+edition = "2024"
+authors = ["Michael Bachmann <mbachmann@bbmsoft.net>"]
+description = "Shared building blocks of the Wörterbuch cluster and redundancy orchestrators."
+repository = "https://github.com/babymotte/worterbuch"
+readme = "README.md"
+license = "AGPL-3.0-or-later"
+keywords = ["message", "broker", "data", "base", "pubsub"]
+categories = ["database-implementations"]
+
+[features]
+jemalloc = ["worterbuch-common/jemalloc", "dep:tower-http"]
+default = ["jemalloc"]
+
+[dependencies]
+axum = { workspace = true, features = ["http2"] }
+miette = { workspace = true }
+opentelemetry = { workspace = true }
+opentelemetry_sdk = { workspace = true }
+opentelemetry-otlp = { workspace = true, features = ["grpc-tonic"] }
+opentelemetry-resource-detectors = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = [
+    "rt",
+    "macros",
+    "tracing",
+    "net",
+    "process",
+    "sync",
+    "time",
+] }
+tokio-process-terminate = { workspace = true }
+tosub = { workspace = true }
+totils = { workspace = true }
+tower-http = { workspace = true, features = ["trace", "cors"], optional = true }
+tracing = { workspace = true }
+tracing-opentelemetry = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+worterbuch-common = { workspace = true }
+
+[lints.rust]
+# unsafe_code = "forbid"
+
+[lints.clippy]
+all = "deny"
+enum_glob_use = "deny"
+unwrap_used = "deny"

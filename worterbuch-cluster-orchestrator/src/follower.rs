@@ -15,11 +15,7 @@
  *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-use super::{
-    PeerMessage,
-    config::Config,
-    process_manager::{ChildProcessManager, CommandDefinition},
-};
+use super::{PeerMessage, config::Config};
 use crate::{
     Heartbeat, HeartbeatRequest, Vote,
     config::Peers,
@@ -31,6 +27,9 @@ use tokio::{net::UdpSocket, time::sleep};
 use tosub::Subsystem;
 use totils::while_select;
 use tracing::{Level, info, instrument, trace, warn};
+use worterbuch_orchestrator_common::process_manager::{
+    ChildProcessManager, CommandDefinition, ExitPolicy,
+};
 
 pub async fn follow(
     subsys: &Subsystem,
@@ -44,7 +43,8 @@ pub async fn follow(
     } else {
         return Ok(());
     };
-    let Some(mut proc_manager) = ChildProcessManager::new(subsys, "wb-server-follower", true)
+    let Some(mut proc_manager) =
+        ChildProcessManager::new(subsys, "wb-server-follower", ExitPolicy::Restart)
     else {
         trace!("shutdown requested, not spawning new child process manager");
         return Ok(());

@@ -15,10 +15,7 @@
  *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-use super::{
-    config::Config,
-    process_manager::{ChildProcessManager, CommandDefinition},
-};
+use super::config::Config;
 use crate::{
     Heartbeat, PeerInfo, PeerMessage, Vote,
     config::Peers,
@@ -30,6 +27,9 @@ use std::{ops::ControlFlow, time::Instant};
 use tokio::{net::UdpSocket, select, sync::mpsc, time::interval};
 use tosub::Subsystem;
 use tracing::{Level, debug, error, info, instrument, trace, warn};
+use worterbuch_orchestrator_common::process_manager::{
+    ChildProcessManager, CommandDefinition, ExitPolicy,
+};
 
 pub async fn lead(
     subsys: &Subsystem,
@@ -39,7 +39,9 @@ pub async fn lead(
     peers: &mut Peers,
     peers_rx: &mut mpsc::Receiver<(Peers, PeerInfo, Option<usize>)>,
 ) -> Result<()> {
-    let Some(mut proc_manager) = ChildProcessManager::new(subsys, "wb-server-leader", false) else {
+    let Some(mut proc_manager) =
+        ChildProcessManager::new(subsys, "wb-server-leader", ExitPolicy::Shutdown)
+    else {
         trace!("shutdown requested, not spawning new child process manager");
         return Ok(());
     };

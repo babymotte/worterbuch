@@ -53,9 +53,9 @@ spec:
           imagePullPolicy: {{ $.Values.image.pullPolicy }}
           env:
             - name: WORTERBUCH_LOG
-              value: info,worterbuch_cluster_orchestrator::stats=warn
+              value: info,worterbuch_orchestrator_common::stats=warn
             - name: WORTERBUCH_TRACING
-              value: info,worterbuch_cluster_orchestrator=debug,worterbuch_cluster_orchestrator::stats=warn,worterbuch=debug
+              value: info,worterbuch_cluster_orchestrator=debug,worterbuch_orchestrator_common=debug,worterbuch_orchestrator_common::stats=warn,worterbuch=debug
             - name: WBCLUSTER_RAFT_PORT
               value: "{{ $.Values.service.port.raft }}"
             - name: WBCLUSTER_STATS_PORT

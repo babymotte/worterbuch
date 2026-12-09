@@ -15,7 +15,7 @@
  *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-use miette::{Context, IntoDiagnostic, Result};
+use miette::{Context, IntoDiagnostic, Result, bail};
 use std::{fmt, ops::ControlFlow, process::Stdio, time::Duration};
 use tokio::{
     process::{Child, ChildStdin, Command},
@@ -59,6 +59,20 @@ impl fmt::Display for CommandDefinition {
     }
 }
 
+/// What the child process manager does when the child process exits on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitPolicy {
+    /// Restart the child process (with a growing delay); gives up and shuts down the orchestrator after too many crashes.
+    Restart,
+    /// Shut down the whole orchestrator. If the child process exited on its own (rather than being
+    /// stopped), the orchestrator terminates with an error and thus a non-zero exit code, so
+    /// whatever manages it (systemd, docker, kubernetes) can restart it.
+    Shutdown,
+    /// Stop the child process manager without restarting the child or shutting down the orchestrator.
+    /// Use [`ChildProcessManager::exited`] to get notified.
+    Return,
+}
+
 pub struct ChildProcessManagerActor {
     subsys: Subsystem,
     api_rx: mpsc::Receiver<ChildProcessMessage>,
@@ -67,7 +81,8 @@ pub struct ChildProcessManagerActor {
     stdin: Option<ChildStdin>,
     started: bool,
     stopped: bool,
-    restart: bool,
+    exit_policy: ExitPolicy,
+    child_exited: bool,
 }
 
 pub struct ChildProcessManager {
@@ -103,21 +118,25 @@ impl ChildProcessManagerActor {
             }
         }
 
-        self.child_process_stopped();
-
-        Ok(())
+        self.child_process_stopped()
     }
 
     #[instrument(skip(self), fields())]
-    fn child_process_stopped(self) {
+    fn child_process_stopped(self) -> Result<()> {
         info!("Child process manager actor stopped.");
 
-        if !self.restart && self.started {
+        if self.exit_policy == ExitPolicy::Shutdown && self.started && self.child_exited {
+            bail!("child process exited unexpectedly and automatic restart is disabled");
+        }
+
+        if self.exit_policy == ExitPolicy::Shutdown && self.started {
             info!("Automatic restart disabled, shutting down …");
             self.subsys.request_global_shutdown_because(
                 "child process stopped and automatic restart is disabled",
             );
         }
+
+        Ok(())
     }
 
     async fn run_child_process(
@@ -195,14 +214,15 @@ impl ChildProcessManagerActor {
                 return Ok(ControlFlow::Break(()));
             },
             exit_code = proc.wait() => {
+                self.child_exited = true;
                 match exit_code.into_diagnostic().wrap_err_with(||format!("could not get exit code of child process {cmd}"))?.code() {
                     Some(exit_code) => warn!("Child process {} terminated with exit code {exit_code}.", cmd),
                     None => warn!("Child process {} terminated with unknown exit code", cmd)
                 }
-                if *crash_counter >= 10 {
-                    self.restart = false;
+                if *crash_counter >= 10 && self.exit_policy == ExitPolicy::Restart {
+                    self.exit_policy = ExitPolicy::Shutdown;
                 }
-                if self.restart {
+                if self.exit_policy == ExitPolicy::Restart {
                     *crash_counter += 1;
                     let del = delay(*crash_counter);
                     *wait = Some(del);
@@ -266,7 +286,7 @@ impl ChildProcessManagerActor {
 }
 
 impl ChildProcessManager {
-    pub fn new(subsys: &Subsystem, name: &str, restart: bool) -> Option<Self> {
+    pub fn new(subsys: &Subsystem, name: &str, exit_policy: ExitPolicy) -> Option<Self> {
         let (api_tx, api_rx) = mpsc::channel(1);
 
         let Some(subsys) = subsys.spawn(name, async move |s| {
@@ -278,7 +298,8 @@ impl ChildProcessManager {
                 command: None,
                 started: false,
                 stopped: false,
-                restart,
+                exit_policy,
+                child_exited: false,
             };
             actor.run_process_manager().await
         }) else {
@@ -295,6 +316,12 @@ impl ChildProcessManager {
             .api_tx
             .send(ChildProcessMessage::Restart(command))
             .await;
+    }
+
+    /// Resolves once the child process manager has stopped, e.g. because the child process
+    /// exited and the exit policy is [`ExitPolicy::Return`].
+    pub async fn exited(&self) {
+        let _ = self.subsys.join().await;
     }
 
     #[instrument(skip(self), err)]

@@ -17,17 +17,13 @@
 
 mod config;
 mod election;
-mod error;
 mod follower;
 mod leader;
-mod process_manager;
 mod socket;
-mod stats;
-mod telemetry;
 mod udp_check;
 mod utils;
 
-use crate::{config::Peers, stats::StatsSender, udp_check::run_udp_check};
+use crate::{config::Peers, udp_check::run_udp_check};
 use config::instrument_and_load_config;
 use election::{ElectionOutcome, elect_leader};
 use follower::follow;
@@ -35,7 +31,6 @@ use leader::lead;
 use miette::{Context, Result, miette};
 use serde::{Deserialize, Serialize};
 use socket::init_socket;
-use stats::start_stats_endpoint;
 use std::{
     cmp::Ordering,
     net::{IpAddr, SocketAddr},
@@ -45,6 +40,7 @@ use tokio::{fs::File, sync::mpsc};
 use tosub::Subsystem;
 use totils::CancelOn;
 use tracing::{debug, instrument};
+use worterbuch_orchestrator_common::stats::{StatsSender, start_stats_endpoint};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

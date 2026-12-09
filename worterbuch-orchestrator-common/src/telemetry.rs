@@ -15,24 +15,47 @@
  *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-use crate::config::TelemetryConfig;
-use crate::{config::EndpointConfig, error::WorterbuchClusterOrchestratorResult};
+use crate::error::OrchestratorResult;
 use opentelemetry::{KeyValue, global, trace::TracerProvider};
 use opentelemetry_otlp::WithExportConfig;
 use opentelemetry_resource_detectors::{
     HostResourceDetector, OsResourceDetector, ProcessResourceDetector,
 };
 use opentelemetry_sdk::{Resource, propagation::TraceContextPropagator, trace::SdkTracerProvider};
+use serde::Deserialize;
 use tracing::{info, level_filters::LevelFilter};
 use tracing_subscriber::{
     EnvFilter, Layer, Registry, layer::SubscriberExt, util::SubscriberInitExt,
 };
 use worterbuch_common::logging::{self, ReloadableTargets};
 
+/// Where to export traces to.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EndpointConfig {
+    Grpc(String),
+    Http(String),
+}
+
+/// Configuration of the OpenTelemetry trace export.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TelemetryConfig {
+    pub endpoint: EndpointConfig,
+    /// The service name reported to the telemetry backend.
+    pub app_name: String,
+}
+
+impl TelemetryConfig {
+    pub fn instance_name(&self, node_id: &str) -> String {
+        format!("{}/{}", self.app_name, node_id)
+    }
+}
+
+/// Sets up console logging and, if configured, trace export.
 pub async fn init(
     config: Option<&TelemetryConfig>,
     node_id: String,
-) -> WorterbuchClusterOrchestratorResult<ReloadableTargets<Registry>> {
+) -> OrchestratorResult<ReloadableTargets<Registry>> {
     let (log_layer, log_handle) = logging::console_log_layer();
 
     let subscriber = tracing_subscriber::registry().with(log_layer);
@@ -57,7 +80,7 @@ pub async fn init(
             .with_batch_exporter(exporter)
             .with_resource(
                 Resource::builder()
-                    .with_service_name(config.app.name.clone())
+                    .with_service_name(config.app_name.clone())
                     .with_detectors(&[
                         Box::new(HostResourceDetector::default()),
                         Box::new(OsResourceDetector),

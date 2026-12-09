@@ -34,8 +34,8 @@ RUN cargo build -p worterbuch-cluster-orchestrator --release
 FROM babymotte/worterbuch:${WORTERBUCH_VERSION}
 WORKDIR /app
 COPY --from=wbco-builder /app/target/release/worterbuch-cluster-orchestrator /usr/local/bin
-ENV WORTERBUCH_LOG=info,worterbuch_cluster_orchestrator::stats=warn
-ENV WORTERBUCH_TRACING=info,worterbuch_cluster_orchestrator=debug,worterbuch=debug
+ENV WORTERBUCH_LOG=info,worterbuch_orchestrator_common::stats=warn
+ENV WORTERBUCH_TRACING=info,worterbuch_cluster_orchestrator=debug,worterbuch_orchestrator_common=debug,worterbuch=debug
 ENV WBCLUSTER_CONFIG_PATH=/cfg/config.yaml
 ENV WBCLUSTER_HEARTBEAT_INTERVAL=100
 ENV WBCLUSTER_HEARTBEAT_MIN_TIMEOUT=500

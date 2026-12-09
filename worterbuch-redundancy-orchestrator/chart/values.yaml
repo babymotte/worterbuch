@@ -1,0 +1,128 @@
+# Default values for worterbuch-redundancy-orchestrator.
+
+image:
+  repository: babymotte/worterbuch-redundancy-orchestrator
+  pullPolicy: IfNotPresent
+  # Overrides the image tag whose default is the chart appVersion.
+  tag: ""
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  automount: true
+  annotations: {}
+  name: ""
+
+podAnnotations: {}
+
+podSecurityContext: {}
+
+securityContext: {}
+
+ingress:
+  enabled: true
+  className: ""
+  annotations: {}
+  hosts:
+    - host: wb.local
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+resources: {}
+
+nodeSelector: {}
+
+tolerations: []
+
+# Primary and secondary should run on different nodes, otherwise one node failure takes down both.
+affinity: {}
+
+storage:
+  data:
+    enabled: true
+    size: 3Gi
+    className: ""
+  profiling:
+    enabled: true
+    size: 3Gi
+    className: ""
+
+keepalive:
+  time: 5
+  interval: 2
+  retries: 3
+
+timeouts:
+  send: 1
+  shutdown: 20
+
+channelBufferSize: 10000
+extendedMonitoring: 1
+
+persistence:
+  interval: 5
+  mode: "ReDB"
+
+service:
+  # type of the client service (routes to the current leader only)
+  type: NodePort
+  httpNodePort: 30081
+  tcpNodePort: 30091
+  port:
+    http: 80
+    tcp: 9090
+    clusterSync: 8282
+    negotiation: 8181
+    stats: 8383
+
+# The two instances; the keys must be "primary" and "secondary".
+instances:
+  primary:
+    statsNodePort: 30084
+    # statsHost: stats.primary.wb.local
+  secondary:
+    statsNodePort: 30085
+    # statsHost: stats.secondary.wb.local
+
+negotiation:
+  # timeouts and intervals in milliseconds
+  connectTimeout: 1000
+  negotiationTimeout: 10000
+  splitBrainCheckInterval: 2000
+
+livenessProbe:
+  httpGet:
+    path: /api/v1/get/%24SYS/mode
+    port: http
+  periodSeconds: 1
+  timeoutSeconds: 1
+  successThreshold: 1
+  failureThreshold: 30
+
+readinessProbe:
+  httpGet:
+    path: /ready
+    port: stats
+  periodSeconds: 1
+  timeoutSeconds: 1
+  successThreshold: 1
+  failureThreshold: 1
+
+authToken: ""
+
+telemetry:
+  endpoint:
+    grpc: ""
+    http: ""
+
+cors:
+  allowedOrigins: ""
+
+profiling:
+  enabled: false
+  mallocConf: "thp:always,metadata_thp:always,prof:true,prof_active:true,lg_prof_sample:19,lg_prof_interval:30,prof_gdump:false,prof_leak:true,prof_final:true,prof_prefix:/profiling/jeprof"

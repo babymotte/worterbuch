@@ -16,7 +16,7 @@
  */
 
 use super::PeerInfo;
-use crate::{Priority, load_millis_since_active, telemetry};
+use crate::{Priority, load_millis_since_active};
 use clap::Parser;
 use miette::{Context, IntoDiagnostic, Result, bail, miette};
 use serde::Deserialize;
@@ -30,6 +30,7 @@ use tokio::{fs, sync::mpsc, time::interval};
 use tosub::Subsystem;
 use totils::while_select;
 use tracing::{debug, error, info, warn};
+use worterbuch_orchestrator_common::telemetry::{self, EndpointConfig};
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -96,17 +97,13 @@ pub struct TelemetryConfig {
     pub app: AppConfig,
 }
 
-impl TelemetryConfig {
-    pub fn instance_name(&self, node_id: &str) -> String {
-        format!("{}/{}", self.app.name, node_id)
+impl From<&TelemetryConfig> for telemetry::TelemetryConfig {
+    fn from(value: &TelemetryConfig) -> Self {
+        telemetry::TelemetryConfig {
+            endpoint: value.endpoint.clone(),
+            app_name: value.app.name.clone(),
+        }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum EndpointConfig {
-    Grpc(String),
-    Http(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -347,7 +344,11 @@ pub async fn instrument_and_load_config(
         .await
         .wrap_err("failed to load config file")?;
 
-    let log_reload_handle = telemetry::init(config_file.telemetry.as_ref(), args.node_id.clone())
+    let telemetry_config = config_file
+        .telemetry
+        .as_ref()
+        .map(telemetry::TelemetryConfig::from);
+    let log_reload_handle = telemetry::init(telemetry_config.as_ref(), args.node_id.clone())
         .await
         .wrap_err("initializing telemetry failed")?;
 
