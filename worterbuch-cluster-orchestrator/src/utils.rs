@@ -18,16 +18,29 @@
 use super::{HeartbeatRequest, PeerMessage, VoteRequest, VoteResponse, config::Config};
 use crate::config::Peers;
 use miette::{Context, IntoDiagnostic, Result};
-use std::{future::Future, ops::ControlFlow};
+use std::{future::Future, io, net::SocketAddr, ops::ControlFlow};
 use tokio::net::UdpSocket;
 use tracing::{Level, error, instrument, warn};
 
-// #[instrument(skip(config, socket), level = "trace", err)]
-pub async fn send_heartbeat_requests(
-    config: &Config,
-    socket: &UdpSocket,
-    peers: &Peers,
-) -> Result<()> {
+/// Sends a peer message from a fresh ephemeral UDP socket (same approach as the UDP check).
+/// Sending from the raft socket reuses the same 5-tuple (pod-ip:raft-port -> node-ip:node-port) for
+/// every message; with heartbeats every few hundred milliseconds the UDP conntrack/DNAT entry never
+/// expires and keeps pointing to a previous endpoint after the peer restarted, so the restarted peer
+/// misses all heartbeats until kube-proxy flushes the entry and a split brain may follow. A new source
+/// port forces a fresh conntrack lookup per message. Receiving stays on the raft socket; replies are
+/// addressed via the configured peer address, not the sender address.
+pub(crate) async fn send_to_peer(data: &[u8], addr: SocketAddr) -> io::Result<usize> {
+    let bind_addr: SocketAddr = if addr.is_ipv4() {
+        SocketAddr::from(([0, 0, 0, 0], 0))
+    } else {
+        SocketAddr::from(([0u16; 8], 0))
+    };
+    let sender = UdpSocket::bind(bind_addr).await?;
+    sender.send_to(data, addr).await
+}
+
+// #[instrument(skip(config), level = "trace", err)]
+pub async fn send_heartbeat_requests(config: &Config, peers: &Peers) -> Result<()> {
     let node_id = config.node_id.clone();
 
     let msg = PeerMessage::Heartbeat(super::Heartbeat::Request(HeartbeatRequest { node_id }));
@@ -35,8 +48,7 @@ pub async fn send_heartbeat_requests(
     let data = data.as_bytes();
 
     for peer in peers.peer_nodes() {
-        socket
-            .send_to(data, peer.raft_addr())
+        send_to_peer(data, peer.raft_addr())
             .await
             .into_diagnostic()
             .wrap_err_with(|| {
@@ -50,12 +62,11 @@ pub async fn send_heartbeat_requests(
     Ok(())
 }
 
-#[instrument(skip(config, socket), level = "trace", err)]
+#[instrument(skip(config), level = "trace", err)]
 pub async fn send_heartbeat_response(
     heartbeat: &HeartbeatRequest,
     config: &Config,
     peers: &Peers,
-    socket: &UdpSocket,
 ) -> Result<()> {
     let peer_addr = if let Some(it) = peers.raft_addr(&heartbeat.node_id) {
         it
@@ -69,8 +80,7 @@ pub async fn send_heartbeat_response(
     let data = serde_json::to_string(&msg).expect("PeerMessage not serializeable");
     let data = data.as_bytes();
 
-    socket
-        .send_to(data, peer_addr)
+    send_to_peer(data, peer_addr)
         .await
         .into_diagnostic()
         .wrap_err_with(|| {
@@ -83,13 +93,8 @@ pub async fn send_heartbeat_response(
     Ok(())
 }
 
-#[instrument(skip(config, socket), err)]
-pub async fn support_vote(
-    vote: VoteRequest,
-    config: &Config,
-    socket: &UdpSocket,
-    peers: &Peers,
-) -> Result<()> {
+#[instrument(skip(config), err)]
+pub async fn support_vote(vote: VoteRequest, config: &Config, peers: &Peers) -> Result<()> {
     if let Some(addr) = peers.raft_addr(&vote.node_id) {
         let resp = PeerMessage::Vote(super::Vote::Response(VoteResponse {
             node_id: config.node_id.to_owned(),
@@ -98,8 +103,7 @@ pub async fn support_vote(
         let data = serde_json::to_string(&resp).expect("PeerMessage not serializeable");
         let data = data.as_bytes();
 
-        socket
-            .send_to(data, addr)
+        send_to_peer(data, addr)
             .await
             .into_diagnostic()
             .wrap_err_with(|| format!("error sending peer message to {}@{}", vote.node_id, addr))?;

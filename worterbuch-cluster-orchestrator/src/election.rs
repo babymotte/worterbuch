@@ -321,7 +321,7 @@ impl<'a> Election<'a> {
                 vote.node_id, vote.priority, self.prio
             );
             self.votes_in_my_favor = self.votes_in_my_favor.saturating_sub(1);
-            support_vote(vote.clone(), self.config, self.socket, self.peers)
+            support_vote(vote.clone(), self.config, self.peers)
                 .await
                 .wrap_err_with(|| {
                     format!(
@@ -370,7 +370,7 @@ impl<'a> Election<'a> {
                             "Looks like node '{}' is trying to become leader and has priority {:?} (>= {:?}). Let's support it.",
                             vote.node_id, vote.priority, self.prio
                         );
-                        support_vote(vote.clone(), self.config, self.socket, self.peers)
+                        support_vote(vote.clone(), self.config, self.peers)
                             .await
                             .wrap_err_with(|| {
                                 format!(
@@ -483,8 +483,7 @@ impl<'a> Election<'a> {
                 "Sending vote request to {}@{} …",
                 peer.node_id, peer.address
             );
-            self.socket
-                .send_to(&buf, peer.raft_addr())
+            crate::utils::send_to_peer(&buf, peer.raft_addr())
                 .await
                 .into_diagnostic()
                 .wrap_err_with(|| {

@@ -66,8 +66,7 @@ pub async fn follow(
             it = listen(socket, &mut buf, |msg| process_peer_message(
                 msg,
                 &leader_heartbeat,
-                config, peers,
-                socket
+                config, peers
             )) => it.wrap_err("follower encountered an error while listening for leader heartbeats")?,
         }
     }
@@ -82,13 +81,12 @@ pub async fn follow(
     Ok(())
 }
 
-#[instrument(level = Level::TRACE, skip(config, peers, socket))]
+#[instrument(level = Level::TRACE, skip(config, peers))]
 async fn process_peer_message(
     msg: PeerMessage,
     leader_heartbeat: &HeartbeatRequest,
     config: &Config,
     peers: &Peers,
-    socket: &UdpSocket,
 ) -> Result<ControlFlow<()>> {
     match msg {
         PeerMessage::Vote(Vote::Request(vote)) => {
@@ -105,7 +103,7 @@ async fn process_peer_message(
         }
         PeerMessage::Heartbeat(Heartbeat::Request(heartbeat)) => {
             if &heartbeat == leader_heartbeat {
-                send_heartbeat_response(&heartbeat, config, peers, socket)
+                send_heartbeat_response(&heartbeat, config, peers)
                     .await
                     .wrap_err("follower encountered an error while sending heartbeat response")?;
                 return Ok(ControlFlow::Break(()));

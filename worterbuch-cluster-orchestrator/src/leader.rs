@@ -82,7 +82,7 @@ pub async fn lead(
         select! {
             _ = heartbeat_interval.tick() => {
                 trace!("Sending heartbeat …");
-                send_heartbeat_requests(config, socket, peers).await.wrap_err("leader failed to send heartbeat requests")?;
+                send_heartbeat_requests(config, peers).await.wrap_err("leader failed to send heartbeat requests")?;
                 if !check_heartbeat_responses(&heartbeat_responses, config, peers) {
                     break;
                 }
