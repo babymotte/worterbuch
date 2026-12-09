@@ -22,7 +22,7 @@ use crate::{
     utils::{listen, send_heartbeat_requests},
 };
 use hashbrown::HashMap;
-use miette::{Context, Result};
+use miette::{Context, Result, bail};
 use std::{ops::ControlFlow, time::Instant};
 use tokio::{net::UdpSocket, select, sync::mpsc, time::interval};
 use tosub::Subsystem;
@@ -31,6 +31,11 @@ use worterbuch_orchestrator_common::process_manager::{
     ChildProcessManager, CommandDefinition, ExitPolicy,
 };
 
+/// Runs worterbuch in leader mode until shutdown or until stepping down.
+///
+/// Stepping down (quorum lost or split brain) and the worterbuch process exiting on its own both
+/// result in an error, so the orchestrator exits with a non-zero exit code and gets restarted by
+/// whatever manages it (systemd, docker, kubernetes).
 pub async fn lead(
     subsys: &Subsystem,
     socket: &mut UdpSocket,
@@ -61,7 +66,7 @@ pub async fn lead(
 
     let mut peers_changed: Option<Instant> = None;
 
-    loop {
+    let step_down_reason = loop {
         let update_quorum = if let Some(instant) = &peers_changed {
             config.quorum_configured.is_some()
                 || instant.elapsed().as_secs() > 10 + 2 * config.config_scan_interval
@@ -86,7 +91,7 @@ pub async fn lead(
                 trace!("Sending heartbeat …");
                 send_heartbeat_requests(config, socket, peers).await.wrap_err("leader failed to send heartbeat requests")?;
                 if !check_heartbeat_responses(&heartbeat_responses, config, peers) {
-                    break;
+                    break Some("quorum is no longer met");
                 }
             },
             recv = peers_rx.recv() => if let Some((p, m, q)) = recv {
@@ -99,23 +104,27 @@ pub async fn lead(
                 *me = m;
                 peers_changed = Some(Instant::now());
             } else {
-                break;
+                break Some("the config file watcher stopped");
             },
             flow = listen(socket, &mut buf, |msg| process_peer_message(
                 msg,
                 config,
                 &mut heartbeat_responses
             )) => if let ControlFlow::Break(_) = flow.wrap_err("leader encountered an error while listening for peer messages")? {
-                break;
+                break Some("another node claims to be leader (split brain)");
             },
-            _ = subsys.shutdown_requested() => break,
+            _ = subsys.shutdown_requested() => break None,
         }
-    }
+    };
 
     proc_manager
         .stop()
         .await
         .wrap_err("leader failed to stop process manager")?;
+
+    if let Some(reason) = step_down_reason {
+        bail!("leader stepped down because {reason}");
+    }
 
     Ok(())
 }

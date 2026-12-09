@@ -64,9 +64,9 @@ impl fmt::Display for CommandDefinition {
 pub enum ExitPolicy {
     /// Restart the child process (with a growing delay); gives up and shuts down the orchestrator after too many crashes.
     Restart,
-    /// Shut down the whole orchestrator. If the child process exited on its own (rather than being
-    /// stopped), the orchestrator terminates with an error and thus a non-zero exit code, so
-    /// whatever manages it (systemd, docker, kubernetes) can restart it.
+    /// Shut down the whole orchestrator with an error (and thus a non-zero exit code), so whatever
+    /// manages it (systemd, docker, kubernetes) can restart it. Only applies if the child process
+    /// exits on its own; stopping it via [`ChildProcessManager::stop`] does not shut anything down.
     Shutdown,
     /// Stop the child process manager without restarting the child or shutting down the orchestrator.
     /// Use [`ChildProcessManager::exited`] to get notified.
@@ -127,13 +127,6 @@ impl ChildProcessManagerActor {
 
         if self.exit_policy == ExitPolicy::Shutdown && self.started && self.child_exited {
             bail!("child process exited unexpectedly and automatic restart is disabled");
-        }
-
-        if self.exit_policy == ExitPolicy::Shutdown && self.started {
-            info!("Automatic restart disabled, shutting down …");
-            self.subsys.request_global_shutdown_because(
-                "child process stopped and automatic restart is disabled",
-            );
         }
 
         Ok(())
