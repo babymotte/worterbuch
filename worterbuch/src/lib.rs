@@ -330,6 +330,8 @@ fn tcp_server(
     }
 }
 
+// the parameters are only used on unix, elsewhere there are no unix sockets
+#[cfg_attr(not(target_family = "unix"), allow(unused_variables))]
 fn unix_socket(api: &CloneableWbApi, subsys: &Subsystem, config: &Config) -> Option<Subsystem> {
     #[cfg(target_family = "unix")]
     if config.role.accept_client_connections()
