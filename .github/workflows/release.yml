@@ -17,11 +17,21 @@ jobs:
     uses: ./.github/workflows/checks.yml
     secrets: inherit
 
-  # runs in parallel with the checks, nothing gets published unless both pass
-  build:
+  # The builds run in parallel with the checks, nothing gets published unless
+  # both pass. They are split in two so the docker images only wait for the
+  # binaries they contain, not for the slow macOS builds.
+  build-docker:
     uses: ./.github/workflows/build.yml
     with:
       upload: true
+      variants: docker
+    secrets: inherit
+
+  build-rest:
+    uses: ./.github/workflows/build.yml
+    with:
+      upload: true
+      variants: rest
     secrets: inherit
 
   publish:
@@ -47,7 +57,7 @@ jobs:
           CRATES_TOKEN: ${{ secrets.CRATES_TOKEN }}
 
   github-release:
-    needs: [checks, build]
+    needs: [checks, build-docker, build-rest]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -66,7 +76,7 @@ jobs:
           files: zips/*.zip
 
   docker:
-    needs: [checks, build]
+    needs: [checks, build-docker]
     runs-on: ubuntu-latest
     env:
       PLATFORMS: linux/amd64,linux/arm64,linux/arm/v7
