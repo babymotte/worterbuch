@@ -1,5 +1,3 @@
-# Worterbuch Dockerfile for x86_64
-#
 # Copyright (C) 2024 Michael Bachmann
 #
 # This program is free software: you can redistribute it and/or modify
@@ -14,6 +12,13 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+# Where the worterbuch binary comes from:
+#   source   (default) compile it inside the image build
+#   prebuilt copy it from dist/<TARGETPLATFORM>/ in the build context, e.g.
+#            dist/linux/amd64/worterbuch (used by the release workflow, which
+#            builds all binaries once and reuses them here)
+ARG BINARIES=source
 
 FROM rust:1-trixie AS worterbuch-chef
 RUN cargo install cargo-chef
@@ -31,12 +36,21 @@ RUN cargo chef cook -p worterbuch --release --recipe-path recipe.json
 COPY . .
 RUN cargo build -p worterbuch --release
 
+FROM scratch AS binaries-source
+COPY --from=worterbuch-builder /app/target/release/worterbuch /
+
+FROM scratch AS binaries-prebuilt
+ARG TARGETPLATFORM
+COPY dist/${TARGETPLATFORM}/worterbuch /
+
+FROM binaries-${BINARIES} AS binaries
+
 FROM debian:trixie-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends linux-perf \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-COPY --from=worterbuch-builder /app/target/release/worterbuch /usr/local/bin
+COPY --from=binaries --chmod=755 /worterbuch /usr/local/bin/
 COPY --chmod=755 worterbuch/docker/wb-perf-top.sh /usr/local/bin/wb-perf-top
 ENV WORTERBUCH_LOG=info
 ENV WORTERBUCH_TRACING=info,worterbuch=debug

@@ -1,0 +1,61 @@
+name: Checks
+
+# Reusable: format check, clippy and tests for every feature combination.
+# Called by ci.yml (push to main / PRs) and release.yml (tags).
+
+on:
+  workflow_call:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (${{ matrix.label || 'default-' }}x86_64-unknown-linux-gnu)
+    runs-on: ubuntu-24.04
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - args: ""
+            label: ""
+          - args: "--no-default-features"
+            label: "embedded-"
+          - args: "--features=commercial"
+            label: "commercial-"
+          - args: "--no-default-features --features=commercial"
+            label: "embedded-commercial-"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install latest rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      # Only main writes caches; PRs and tags restore main's (GitHub scopes
+      # caches by ref and lets every ref read the default branch's).
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-${{ matrix.label || 'default-' }}x86_64-unknown-linux-gnu
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run format check
+        if: matrix.label == ''
+        run: cargo fmt --check
+
+      - name: Run linter
+        env:
+          WORTERBUCH_LICENSE_PUBLIC_KEY: ${{ secrets.WORTERBUCH_TEST_LICENSE_PUBLIC_KEY }}
+          WORTERBUCH_LICENSE_FILE: ./tests/license
+        run: cargo clippy --locked ${{ matrix.args }} -- --deny warnings
+
+      - name: Run tests
+        env:
+          WORTERBUCH_LICENSE_PUBLIC_KEY: ${{ secrets.WORTERBUCH_TEST_LICENSE_PUBLIC_KEY }}
+          WORTERBUCH_LICENSE_FILE: ./tests/license
+        run: cargo test --locked ${{ matrix.args }}

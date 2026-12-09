@@ -1,0 +1,6 @@
+# Configuration for cross (https://github.com/cross-rs/cross), used by the
+# release build of the 32 bit ARM targets (.github/workflows/build.yml).
+
+[build.env]
+# read at compile time via env!() in worterbuch/src/license.rs
+passthrough = ["WORTERBUCH_LICENSE_PUBLIC_KEY"]

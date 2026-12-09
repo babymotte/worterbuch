@@ -14,6 +14,9 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 ARG WORTERBUCH_VERSION
+# source (default): compile inside the image build;
+# prebuilt: copy from dist/<TARGETPLATFORM>/ in the build context
+ARG BINARIES=source
 
 FROM rust:1-trixie AS wbco-chef
 RUN cargo install cargo-chef
@@ -31,9 +34,18 @@ RUN cargo chef cook -p worterbuch-cluster-orchestrator --release --recipe-path r
 COPY . .
 RUN cargo build -p worterbuch-cluster-orchestrator --release
 
+FROM scratch AS binaries-source
+COPY --from=wbco-builder /app/target/release/worterbuch-cluster-orchestrator /
+
+FROM scratch AS binaries-prebuilt
+ARG TARGETPLATFORM
+COPY dist/${TARGETPLATFORM}/worterbuch-cluster-orchestrator /
+
+FROM binaries-${BINARIES} AS binaries
+
 FROM babymotte/worterbuch:${WORTERBUCH_VERSION}
 WORKDIR /app
-COPY --from=wbco-builder /app/target/release/worterbuch-cluster-orchestrator /usr/local/bin
+COPY --from=binaries --chmod=755 /worterbuch-cluster-orchestrator /usr/local/bin/
 ENV WORTERBUCH_LOG=info,worterbuch_orchestrator_common::stats=warn
 ENV WORTERBUCH_TRACING=info,worterbuch_cluster_orchestrator=debug,worterbuch_orchestrator_common=debug,worterbuch=debug
 ENV WBCLUSTER_CONFIG_PATH=/cfg/config.yaml

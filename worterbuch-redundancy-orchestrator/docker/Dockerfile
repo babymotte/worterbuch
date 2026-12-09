@@ -17,6 +17,9 @@
 #   docker build -f worterbuch-redundancy-orchestrator/docker/Dockerfile --build-arg WORTERBUCH_VERSION=<version> .
 
 ARG WORTERBUCH_VERSION
+# source (default): compile inside the image build;
+# prebuilt: copy from dist/<TARGETPLATFORM>/ in the build context
+ARG BINARIES=source
 
 FROM rust:1-trixie AS wbro-chef
 RUN cargo install cargo-chef
@@ -34,9 +37,18 @@ RUN cargo chef cook -p worterbuch-redundancy-orchestrator --release --recipe-pat
 COPY . .
 RUN cargo build -p worterbuch-redundancy-orchestrator --release
 
+FROM scratch AS binaries-source
+COPY --from=wbro-builder /app/target/release/worterbuch-redundancy-orchestrator /
+
+FROM scratch AS binaries-prebuilt
+ARG TARGETPLATFORM
+COPY dist/${TARGETPLATFORM}/worterbuch-redundancy-orchestrator /
+
+FROM binaries-${BINARIES} AS binaries
+
 FROM babymotte/worterbuch:${WORTERBUCH_VERSION}
 WORKDIR /app
-COPY --from=wbro-builder /app/target/release/worterbuch-redundancy-orchestrator /usr/local/bin
+COPY --from=binaries --chmod=755 /worterbuch-redundancy-orchestrator /usr/local/bin/
 ENV WORTERBUCH_LOG=info,worterbuch_orchestrator_common::stats=warn
 ENV WORTERBUCH_TRACING=info,worterbuch_redundancy_orchestrator=debug,worterbuch_orchestrator_common=debug,worterbuch=debug
 ENV WBREDUNDANCY_NEGOTIATION_PORT=8181

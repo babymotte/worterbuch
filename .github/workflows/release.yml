@@ -6,132 +6,100 @@ on:
       - "v*.*.*"
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  # keep in sync with checks.yml/build.yml, it is part of rust-cache's key
+  CARGO_TERM_COLOR: always
 
 jobs:
-  test:
-    runs-on: ${{ matrix.image }}
+  checks:
+    uses: ./.github/workflows/checks.yml
+    secrets: inherit
 
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            image: ubuntu-24.04
-            ext: ""
-            args: ""
-            label: ""
-          - target: x86_64-unknown-linux-gnu
-            image: ubuntu-24.04
-            ext: ""
-            args: "--no-default-features"
-            label: "embedded-"
-          - target: x86_64-unknown-linux-gnu
-            image: ubuntu-24.04
-            ext: ""
-            args: "--features=commercial"
-            label: "commercial-"
-          - target: x86_64-unknown-linux-gnu
-            image: ubuntu-24.04
-            ext: ""
-            args: "--no-default-features --features=commercial"
-            label: "embedded-commercial-"
-
-    steps:
-
-      - name: Checkout
-        uses: actions/checkout@v3
-
-      - name: Install latest rust toolchain
-        uses: actions-rs/toolchain@v1
-        with:
-          toolchain: stable
-          default: true
-          override: true
-
-      - name: Cache
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ matrix.label }}${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
-
-      - name: Run format check
-        run: cargo fmt --check
-
-      - name: Run linter
-        env:
-          WORTERBUCH_LICENSE_PUBLIC_KEY: ${{ secrets.WORTERBUCH_TEST_LICENSE_PUBLIC_KEY }}
-          WORTERBUCH_LICENSE_FILE: ./tests/license
-        run: cargo clippy ${{ matrix.args }} -- --deny warnings
-
-      - name: Run tests
-        env:
-          WORTERBUCH_LICENSE_PUBLIC_KEY: ${{ secrets.WORTERBUCH_TEST_LICENSE_PUBLIC_KEY }}
-          WORTERBUCH_LICENSE_FILE: ./tests/license
-        run: cargo test ${{ matrix.args }}
+  # runs in parallel with the checks, nothing gets published unless both pass
+  build:
+    uses: ./.github/workflows/build.yml
+    with:
+      upload: true
+    secrets: inherit
 
   publish:
-    needs: test
-    runs-on: ubuntu-latest
+    needs: checks
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
 
       - name: Install latest rust toolchain
-        uses: actions-rs/toolchain@v1
-        with:
-          toolchain: stable
-          default: true
-          override: true
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Cache
-        uses: actions/cache/restore@v4
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: x86_64-unknown-linux-gnu-${{ hashFiles('**/Cargo.lock') }}
+          shared-key: test-default-x86_64-unknown-linux-gnu
+          save-if: false
 
       - name: Publish to crates.io
         run: ./publish.sh
         env:
           CRATES_TOKEN: ${{ secrets.CRATES_TOKEN }}
 
-  docker-wb:
-    needs: test
+  github-release:
+    needs: [checks, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: worterbuch-*
+          path: zips
+          merge-multiple: true
+
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: zips/*.zip
+
+  docker:
+    needs: [checks, build]
     runs-on: ubuntu-latest
+    env:
+      PLATFORMS: linux/amd64,linux/arm64,linux/arm/v7
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Get Worterbuch version from git tag
+        run: echo "WORTERBUCH_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+
+      # the default-feature linux builds, i.e. exactly what is in the
+      # corresponding zips of the GitHub release
+      - name: Download binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: "worterbuch-{x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu,armv7-unknown-linux-gnueabihf}"
+          path: zips
+          merge-multiple: true
+
+      - name: Lay out binaries per docker platform
+        run: |
+          set -euo pipefail
+          unzip zips/worterbuch-x86_64-unknown-linux-gnu.zip -d dist/linux/amd64
+          unzip zips/worterbuch-aarch64-unknown-linux-gnu.zip -d dist/linux/arm64
+          unzip zips/worterbuch-armv7-unknown-linux-gnueabihf.zip -d dist/linux/arm/v7
+          file dist/linux/*/worterbuch dist/linux/arm/*/worterbuch
 
       - name: Log in to Docker Hub
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_PASSWORD }}
-
-      - name: Docker meta
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          # list of Docker images to use as base name for tags
-          images: |
-            babymotte/worterbuch
-          # generate Docker tags based on the following events/attributes
-          tags: |
-            type=ref,event=branch
-            type=ref,event=pr
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
-            type=sha
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -140,237 +108,67 @@ jobs:
           driver: cloud
           endpoint: "babymotte/default"
 
-      - name: Build and push
-        uses: docker/build-push-action@v5
+      - name: Docker meta (worterbuch)
+        id: meta-wb
+        uses: docker/metadata-action@v5
+        with:
+          images: babymotte/worterbuch
+          tags: &tags |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=sha
+
+      - name: Build and push (worterbuch)
+        uses: docker/build-push-action@v6
         with:
           context: .
           file: ./worterbuch/docker/Dockerfile
-          platforms: linux/amd64,linux/arm64/v8
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          # For pull requests, export results to the build cache.
-          # Otherwise, push to a registry.
-          outputs: ${{ github.event_name == 'pull_request' && 'type=cacheonly' || 'type=registry,push=true' }}
+          platforms: ${{ env.PLATFORMS }}
+          tags: ${{ steps.meta-wb.outputs.tags }}
+          labels: ${{ steps.meta-wb.outputs.labels }}
+          build-args: |
+            BINARIES=prebuilt
+          push: true
 
-  docker-wbco:
-    needs: docker-wb
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Get Worterbuch version from git tag
-        run: echo "WORTERBUCH_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
-
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_PASSWORD }}
-
-      - name: Docker meta
-        id: meta
+      # the orchestrator images are based on babymotte/worterbuch:<version>,
+      # so they have to be built after the one above has been pushed
+      - name: Docker meta (cluster orchestrator)
+        id: meta-wbco
         uses: docker/metadata-action@v5
         with:
-          # list of Docker images to use as base name for tags
-          images: |
-            babymotte/worterbuch-cluster-orchestrator
-          # generate Docker tags based on the following events/attributes
-          tags: |
-            type=ref,event=branch
-            type=ref,event=pr
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
-            type=sha
+          images: babymotte/worterbuch-cluster-orchestrator
+          tags: *tags
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-        with:
-          version: "lab:latest"
-          driver: cloud
-          endpoint: "babymotte/default"
-
-      - name: Build and push
-        uses: docker/build-push-action@v5
+      - name: Build and push (cluster orchestrator)
+        uses: docker/build-push-action@v6
         with:
           context: .
           file: ./worterbuch-cluster-orchestrator/docker/Dockerfile
-          platforms: linux/amd64,linux/arm64/v8
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          platforms: ${{ env.PLATFORMS }}
+          tags: ${{ steps.meta-wbco.outputs.tags }}
+          labels: ${{ steps.meta-wbco.outputs.labels }}
           build-args: |
+            BINARIES=prebuilt
             WORTERBUCH_VERSION=${{ env.WORTERBUCH_VERSION }}
-          # For pull requests, export results to the build cache.
-          # Otherwise, push to a registry.
-          outputs: ${{ github.event_name == 'pull_request' && 'type=cacheonly' || 'type=registry,push=true' }}
+          push: true
 
-  docker-wbro:
-    needs: docker-wb
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Get Worterbuch version from git tag
-        run: echo "WORTERBUCH_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
-
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_PASSWORD }}
-
-      - name: Docker meta
-        id: meta
+      - name: Docker meta (redundancy orchestrator)
+        id: meta-wbro
         uses: docker/metadata-action@v5
         with:
-          # list of Docker images to use as base name for tags
-          images: |
-            babymotte/worterbuch-redundancy-orchestrator
-          # generate Docker tags based on the following events/attributes
-          tags: |
-            type=ref,event=branch
-            type=ref,event=pr
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
-            type=sha
+          images: babymotte/worterbuch-redundancy-orchestrator
+          tags: *tags
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-        with:
-          version: "lab:latest"
-          driver: cloud
-          endpoint: "babymotte/default"
-
-      - name: Build and push
-        uses: docker/build-push-action@v5
+      - name: Build and push (redundancy orchestrator)
+        uses: docker/build-push-action@v6
         with:
           context: .
           file: ./worterbuch-redundancy-orchestrator/docker/Dockerfile
-          platforms: linux/amd64,linux/arm64/v8
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          platforms: ${{ env.PLATFORMS }}
+          tags: ${{ steps.meta-wbro.outputs.tags }}
+          labels: ${{ steps.meta-wbro.outputs.labels }}
           build-args: |
+            BINARIES=prebuilt
             WORTERBUCH_VERSION=${{ env.WORTERBUCH_VERSION }}
-          # For pull requests, export results to the build cache.
-          # Otherwise, push to a registry.
-          outputs: ${{ github.event_name == 'pull_request' && 'type=cacheonly' || 'type=registry,push=true' }}
-
-  release:
-    needs: test
-    runs-on: ${{ matrix.image }}
-
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            image: ubuntu-24.04
-            ext: ""
-            args: ""
-            label: ""
-          - target: x86_64-unknown-linux-gnu
-            image: ubuntu-24.04
-            ext: ""
-            args: "--no-default-features --features=redb,sqlite"
-            label: "embedded-"
-          - target: x86_64-unknown-linux-gnu
-            image: ubuntu-24.04
-            ext: ""
-            args: "--features=commercial"
-            label: "commercial-"
-          - target: x86_64-unknown-linux-gnu
-            image: ubuntu-24.04
-            ext: ""
-            args: "--no-default-features --features=commercial,redb,sqlite"
-            label: "embedded-commercial-"
-          - target: aarch64-unknown-linux-gnu
-            image: ubuntu-24.04-arm
-            ext: ""
-            args: ""
-            label: ""
-          - target: aarch64-unknown-linux-gnu
-            image: ubuntu-24.04-arm
-            ext: ""
-            args: "--no-default-features --features=redb,sqlite"
-            label: "embedded-"
-          - target: aarch64-unknown-linux-gnu
-            image: ubuntu-24.04-arm
-            ext: ""
-            args: "--features=commercial"
-            label: "commercial-"
-          - target: aarch64-unknown-linux-gnu
-            image: ubuntu-24.04-arm
-            ext: ""
-            args: "--no-default-features --features=commercial,redb,sqlite"
-            label: "embedded-commercial-"
-          - target: arm-unknown-linux-gnueabihf
-            image: ubuntu-24.04-arm
-            ext: ""
-            args: "--no-default-features --features=redb,sqlite"
-            label: "embedded-"
-          - target: armv7-unknown-linux-gnueabihf
-            image: ubuntu-24.04-arm
-            ext: ""
-            args: "--no-default-features --features=redb,sqlite"
-            label: "embedded-"
-          - target: armv7-unknown-linux-gnueabihf
-            image: ubuntu-24.04-arm
-            ext: ""
-            args: "--no-default-features --features=commercial,redb,sqlite"
-            label: "embedded-commercial-"
-          - target: x86_64-pc-windows-msvc
-            image: windows-2022
-            ext: ".exe"
-            args: "--no-default-features --features=redb,sqlite,telemetry"
-            label: ""
-          - target: aarch64-apple-darwin
-            image: macos-15
-            ext: ""
-            args: "--no-default-features --features=redb,sqlite,telemetry"
-            label: ""
-          - target: x86_64-apple-darwin
-            image: macos-15-intel
-            ext: ""
-            args: "--no-default-features --features=redb,sqlite,telemetry"
-            label: ""
-
-    steps:
-        
-      - name: Checkout
-        uses: actions/checkout@v3
-
-      - name: Install latest rust toolchain
-        uses: actions-rs/toolchain@v1
-        with:
-          toolchain: stable
-          default: true
-          override: true
-
-      - name: Cache
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ matrix.label }}${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
-
-      - name: Build
-        env:
-          WORTERBUCH_LICENSE_PUBLIC_KEY: ${{ secrets.WORTERBUCH_LICENSE_PUBLIC_KEY }}
-        run: cargo build --release ${{ matrix.args }}
-
-      - name: Package Binaries
-        uses: vimtor/action-zip@v1
-        with:
-          files: target/release/worterbuch-cluster-orchestrator${{ matrix.ext }} target/release/worterbuch-redundancy-orchestrator${{ matrix.ext }} target/release/worterbuch${{ matrix.ext }} target/release/wbdel${{ matrix.ext }} target/release/wbget${{ matrix.ext }} target/release/wbjson${{ matrix.ext }} target/release/wbls${{ matrix.ext }} target/release/wblssub${{ matrix.ext }} target/release/wbpdel${{ matrix.ext }} target/release/wbpget${{ matrix.ext }} target/release/wbpls${{ matrix.ext }} target/release/wbpsub${{ matrix.ext }} target/release/wbpub${{ matrix.ext }} target/release/wbpubs${{ matrix.ext }} target/release/wbset${{ matrix.ext }} target/release/wbsets${{ matrix.ext }} target/release/wbspub${{ matrix.ext }} target/release/wbsub${{ matrix.ext }}
-          dest: worterbuch-${{matrix.label}}${{ matrix.target }}.zip
-
-      - name: Release
-        uses: softprops/action-gh-release@v1
-        with:
-          files: worterbuch-${{matrix.label}}${{ matrix.target }}.zip
+          push: true

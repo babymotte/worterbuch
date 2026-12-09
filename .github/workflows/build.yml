@@ -1,0 +1,162 @@
+name: Build
+
+# Reusable: builds the release binaries for every platform/feature variant and
+# packages each variant as worterbuch-<label><target>.zip.
+#
+# This is the single build matrix of the project: ci.yml calls it to keep the
+# caches warm (and catch build breakage early), release.yml calls it with
+# upload: true and then feeds the very same zips into the GitHub release and
+# the docker images. Keep it the only place where release binaries are built.
+
+on:
+  workflow_call:
+    inputs:
+      upload:
+        description: Upload the packaged zips as workflow artifacts
+        type: boolean
+        default: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # binaries that go into every zip (without .exe)
+  BINARIES: >-
+    worterbuch
+    worterbuch-cluster-orchestrator
+    worterbuch-redundancy-orchestrator
+    wbdel wbget wbjson wbls wblssub wbpdel wbpget wbpls wbpsub
+    wbpub wbpubs wbset wbsets wbspub wbsub
+
+jobs:
+  build:
+    name: build (${{ matrix.label }}${{ matrix.target }})
+    runs-on: ${{ matrix.image }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        # cross: true builds inside a cross-rs container (32 bit ARM, for
+        # which there is no native runner)
+        # The default-feature linux builds of x86_64, aarch64 and armv7 are the
+        # ones that end up in the docker images (see release.yml).
+        include:
+          - target: x86_64-unknown-linux-gnu
+            image: ubuntu-24.04
+            args: ""
+            label: ""
+          - target: x86_64-unknown-linux-gnu
+            image: ubuntu-24.04
+            args: "--no-default-features --features=redb,sqlite"
+            label: "embedded-"
+          - target: x86_64-unknown-linux-gnu
+            image: ubuntu-24.04
+            args: "--features=commercial"
+            label: "commercial-"
+          - target: x86_64-unknown-linux-gnu
+            image: ubuntu-24.04
+            args: "--no-default-features --features=commercial,redb,sqlite"
+            label: "embedded-commercial-"
+          - target: aarch64-unknown-linux-gnu
+            image: ubuntu-24.04-arm
+            args: ""
+            label: ""
+          - target: aarch64-unknown-linux-gnu
+            image: ubuntu-24.04-arm
+            args: "--no-default-features --features=redb,sqlite"
+            label: "embedded-"
+          - target: aarch64-unknown-linux-gnu
+            image: ubuntu-24.04-arm
+            args: "--features=commercial"
+            label: "commercial-"
+          - target: aarch64-unknown-linux-gnu
+            image: ubuntu-24.04-arm
+            args: "--no-default-features --features=commercial,redb,sqlite"
+            label: "embedded-commercial-"
+          - target: armv7-unknown-linux-gnueabihf
+            image: ubuntu-24.04
+            cross: true
+            args: ""
+            label: ""
+          - target: armv7-unknown-linux-gnueabihf
+            image: ubuntu-24.04
+            cross: true
+            args: "--no-default-features --features=redb,sqlite"
+            label: "embedded-"
+          - target: armv7-unknown-linux-gnueabihf
+            image: ubuntu-24.04
+            cross: true
+            args: "--no-default-features --features=commercial,redb,sqlite"
+            label: "embedded-commercial-"
+          - target: arm-unknown-linux-gnueabihf
+            image: ubuntu-24.04
+            cross: true
+            args: "--no-default-features --features=redb,sqlite"
+            label: "embedded-"
+          - target: x86_64-pc-windows-msvc
+            image: windows-2022
+            ext: ".exe"
+            args: "--no-default-features --features=redb,sqlite,telemetry"
+            label: ""
+          - target: aarch64-apple-darwin
+            image: macos-15
+            args: "--no-default-features --features=redb,sqlite,telemetry"
+            label: ""
+          - target: x86_64-apple-darwin
+            image: macos-15-intel
+            args: "--no-default-features --features=redb,sqlite,telemetry"
+            label: ""
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install latest rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install cross
+        if: matrix.cross
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+
+      # One cache per variant, shared between ci.yml and release.yml runs
+      # (same shared-key). Only main writes; tags and PRs restore main's
+      # latest entry, falling back to an older Cargo.lock if needed.
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.label }}${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build
+        shell: bash
+        env:
+          # passed into the cross container via Cross.toml
+          WORTERBUCH_LICENSE_PUBLIC_KEY: ${{ secrets.WORTERBUCH_LICENSE_PUBLIC_KEY }}
+        run: >-
+          ${{ matrix.cross && 'cross' || 'cargo' }} build --release --locked
+          --target ${{ matrix.target }} ${{ matrix.args }}
+
+      - name: Package binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          zip_name="worterbuch-${{ matrix.label }}${{ matrix.target }}.zip"
+          files=()
+          for b in $BINARIES; do files+=("$b${{ matrix.ext }}"); done
+          cd "target/${{ matrix.target }}/release"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            7z a -tzip "../../../$zip_name" "${files[@]}"
+          else
+            zip "../../../$zip_name" "${files[@]}"
+          fi
+
+      - name: Upload
+        if: inputs.upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: worterbuch-${{ matrix.label }}${{ matrix.target }}
+          path: worterbuch-${{ matrix.label }}${{ matrix.target }}.zip
+          if-no-files-found: error
+          retention-days: 7
