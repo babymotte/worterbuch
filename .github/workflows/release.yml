@@ -79,6 +79,9 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: zips/*.zip
+          # v1.7.0-rc.18, v1.8.0-alpha.1 etc. are pre-releases (same rule as
+          # for skipping the Windows/macOS builds in build-rest)
+          prerelease: ${{ contains(github.ref_name, '-') }}
 
   docker:
     needs: [checks, build-docker]
