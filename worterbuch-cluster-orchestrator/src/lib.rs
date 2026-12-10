@@ -20,10 +20,9 @@ mod election;
 mod follower;
 mod leader;
 mod socket;
-mod udp_check;
 mod utils;
 
-use crate::{config::Peers, udp_check::run_udp_check};
+use crate::config::Peers;
 use config::instrument_and_load_config;
 use election::{ElectionOutcome, elect_leader};
 use follower::follow;
@@ -59,7 +58,6 @@ pub fn possibly_truncated(received: usize) -> bool {
 pub enum PeerMessage {
     Vote(Vote),
     Heartbeat(Heartbeat),
-    Ping(Ping),
 }
 
 impl PeerMessage {
@@ -121,10 +119,6 @@ pub enum Heartbeat {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Ping(usize);
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct HeartbeatRequest {
     node_id: String,
 }
@@ -166,9 +160,6 @@ pub async fn instrument_and_run_main(subsys: Subsystem) -> Result<()> {
         .wrap_err("failed to create stats endpoint")?;
     stats.candidate().await;
 
-    if let Some(udp_check_addr) = &config.udp_check {
-        run_udp_check(&subsys, udp_check_addr, &config).await?;
-    }
     run_main(subsys, config, peers_rx, stats).await
 }
 
@@ -278,7 +269,6 @@ mod lib_test {
             PeerMessage::Heartbeat(Heartbeat::Response(HeartbeatResponse {
                 node_id: node_id.clone(),
             })),
-            PeerMessage::Ping(Ping(usize::MAX)),
         ];
         for msg in messages {
             let size = serde_json::to_vec(&msg).expect("not serializeable").len();

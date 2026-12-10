@@ -185,9 +185,6 @@ struct Args {
     /// Config scan interval in seconds
     #[arg(long, env = "WBCLUSTER_CONFIG_SCAN_INTERVAL", default_value_t = 5)]
     config_scan_interval: u64,
-    /// Delay start until UDP traffic is routed to the provided socket address (can be useful when running in kubernetes)
-    #[arg(long, env = "WBCLUSTER_UDP_CHECK", name = "HOST:PORT")]
-    udp_check: Option<String>,
 }
 
 /// Rejects node counts the cluster orchestrator does not support.
@@ -298,7 +295,6 @@ pub struct Config {
     pub suicide_on_split_brain: bool,
     priority: Option<i64>,
     pub quorum_configured: Option<usize>,
-    pub udp_check: Option<String>,
 }
 
 impl Config {
@@ -441,7 +437,6 @@ async fn load_config(
         data_dir,
         quorum_configured: config_file.quorum,
         config_scan_interval: args.config_scan_interval,
-        udp_check: args.udp_check,
     };
     let _ = tx.send((peers, me, config_file.quorum)).await;
     let config_path = args.config_path.into();
