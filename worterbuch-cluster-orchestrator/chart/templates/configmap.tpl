@@ -1,3 +1,6 @@
+{{- if eq (len .Values.nodes) 2 }}
+{{- fail "worterbuch-cluster-orchestrator does not support exactly two nodes, use the worterbuch-redundancy chart instead" }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:

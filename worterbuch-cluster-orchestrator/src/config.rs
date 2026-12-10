@@ -190,8 +190,24 @@ struct Args {
     udp_check: Option<String>,
 }
 
+/// Rejects node counts the cluster orchestrator does not support.
+///
+/// A cluster of exactly two nodes cannot elect a new leader when one node fails (with a majority
+/// quorum of 2), or is prone to split brain (with a quorum of 1). Such setups should use the
+/// redundancy orchestrator instead.
+fn check_node_count(node_count: usize) -> Result<()> {
+    if node_count == 2 {
+        bail!(
+            "A cluster of exactly two nodes is not supported: it cannot elect a leader when one node fails without risking a split brain. Use worterbuch-redundancy-orchestrator for a primary/secondary pair, or add a third node."
+        );
+    }
+    Ok(())
+}
+
 fn quorum_sanity_check(quorum: Option<usize>, peers: &[PeerInfo]) -> Result<(usize, bool)> {
     let node_count = peers.len() + 1;
+
+    check_node_count(node_count)?;
 
     let recommended_min_quorum = node_count / 2 + 1;
 
@@ -477,6 +493,12 @@ async fn reload_config(
             .collect::<Result<Vec<PeerInfo>>>()
             .wrap_err("failed to parse peer info from config file")?;
 
+        if let Err(e) = check_node_count(nodes.len()) {
+            error!("Ignoring change in cluster config, continuing with the last valid config: {e}");
+            // remember the rejected config so the error is only logged once per change
+            return Ok(cf);
+        }
+
         let mut me = None;
         let peers = nodes
             .iter()
@@ -507,5 +529,58 @@ async fn reload_config(
         Ok(cf)
     } else {
         Ok(config_file)
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn peers(count: usize) -> Vec<PeerInfo> {
+        (0..count)
+            .map(|i| PeerInfo {
+                node_id: format!("node-{i}"),
+                address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                raft_port: 1337,
+                sync_port: 6060,
+                priority: None,
+                suicide_on_split_brain: true,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn two_nodes_are_rejected() {
+        let err = check_node_count(2).expect_err("two nodes must be rejected");
+        assert!(
+            err.to_string()
+                .contains("worterbuch-redundancy-orchestrator")
+        );
+    }
+
+    #[test]
+    fn other_node_counts_are_accepted() {
+        for count in [1, 3, 4, 5] {
+            assert!(check_node_count(count).is_ok(), "{count} nodes rejected");
+        }
+    }
+
+    #[test]
+    fn quorum_cannot_bypass_two_node_check() {
+        // one peer + this node = two nodes
+        for quorum in [None, Some(1), Some(2)] {
+            assert!(quorum_sanity_check(quorum, &peers(1)).is_err());
+        }
+    }
+
+    #[test]
+    fn quorum_sanity_check_accepts_supported_clusters() {
+        assert_eq!(quorum_sanity_check(None, &peers(0)).ok(), Some((1, false)));
+        assert_eq!(quorum_sanity_check(None, &peers(2)).ok(), Some((2, false)));
+        assert_eq!(
+            quorum_sanity_check(Some(1), &peers(2)).ok(),
+            Some((1, true))
+        );
     }
 }
