@@ -2,5 +2,5 @@ apiVersion: v2
 name: worterbuch-redundancy
 description: Helm chart for a redundant pair (primary + secondary) of worterbuch servers
 type: application
-version: 1.7.0-rc.18
-appVersion: 1.7.0-rc.18
+version: 1.7.0-rc.19
+appVersion: 1.7.0-rc.19
