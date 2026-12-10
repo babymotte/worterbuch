@@ -15,9 +15,10 @@
 
 # Where the worterbuch binary comes from:
 #   source   (default) compile it inside the image build
-#   prebuilt copy it from dist/<TARGETPLATFORM>/ in the build context, e.g.
+#   prebuilt copy it from <DIST>/<TARGETPLATFORM>/ in the build context, e.g.
 #            dist/linux/amd64/worterbuch (used by the release workflow, which
-#            builds all binaries once and reuses them here)
+#            builds all binaries once and reuses them here; DIST defaults to
+#            dist)
 ARG BINARIES=source
 
 FROM rust:1-trixie AS worterbuch-chef
@@ -41,7 +42,10 @@ COPY --from=worterbuch-builder /app/target/release/worterbuch /
 
 FROM scratch AS binaries-prebuilt
 ARG TARGETPLATFORM
-COPY dist/${TARGETPLATFORM}/worterbuch /
+# directory in the build context holding the binaries, e.g. dist-commercial
+# for the wb-pro image
+ARG DIST=dist
+COPY ${DIST}/${TARGETPLATFORM}/worterbuch /
 
 FROM binaries-${BINARIES} AS binaries
 

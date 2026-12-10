@@ -93,24 +93,28 @@ jobs:
       - name: Get Worterbuch version from git tag
         run: echo "WORTERBUCH_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
 
-      # the default-feature linux builds, i.e. exactly what is in the
-      # corresponding zips of the GitHub release
+      # the default-feature (worterbuch) and commercial (wb-pro) linux builds,
+      # i.e. exactly what is in the corresponding zips of the GitHub release
       - name: Download binaries
         uses: actions/download-artifact@v4
         with:
-          pattern: "worterbuch-{x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu,armv7-unknown-linux-gnueabihf}"
+          pattern: "worterbuch-{,commercial-}{x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu,armv7-unknown-linux-gnueabihf}"
           path: zips
           merge-multiple: true
 
+      # dist/ for worterbuch, dist-commercial/ for wb-pro
       - name: Lay out binaries per docker platform
         run: |
           set -euo pipefail
-          # unzip -d only creates the last path component
-          mkdir -p dist/linux/amd64 dist/linux/arm64 dist/linux/arm/v7
-          unzip zips/worterbuch-x86_64-unknown-linux-gnu.zip -d dist/linux/amd64
-          unzip zips/worterbuch-aarch64-unknown-linux-gnu.zip -d dist/linux/arm64
-          unzip zips/worterbuch-armv7-unknown-linux-gnueabihf.zip -d dist/linux/arm/v7
-          file dist/linux/*/worterbuch dist/linux/arm/*/worterbuch
+          for variant in "" commercial-; do
+            dist="dist${variant:+-${variant%-}}"
+            # unzip -d only creates the last path component
+            mkdir -p "$dist/linux/amd64" "$dist/linux/arm64" "$dist/linux/arm/v7"
+            unzip "zips/worterbuch-${variant}x86_64-unknown-linux-gnu.zip" -d "$dist/linux/amd64"
+            unzip "zips/worterbuch-${variant}aarch64-unknown-linux-gnu.zip" -d "$dist/linux/arm64"
+            unzip "zips/worterbuch-${variant}armv7-unknown-linux-gnueabihf.zip" -d "$dist/linux/arm/v7"
+          done
+          file dist*/linux/*/worterbuch dist*/linux/arm/*/worterbuch
 
       - name: Log in to Docker Hub
         uses: docker/login-action@v3
@@ -146,6 +150,27 @@ jobs:
           labels: ${{ steps.meta-wb.outputs.labels }}
           build-args: |
             BINARIES=prebuilt
+          push: true
+
+      - name: Docker meta (wb-pro)
+        id: meta-wbpro
+        uses: docker/metadata-action@v5
+        with:
+          images: babymotte/wb-pro
+          tags: *tags
+
+      # same image as above, but with the commercial feature enabled
+      - name: Build and push (wb-pro)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./worterbuch/docker/Dockerfile
+          platforms: ${{ env.PLATFORMS }}
+          tags: ${{ steps.meta-wbpro.outputs.tags }}
+          labels: ${{ steps.meta-wbpro.outputs.labels }}
+          build-args: |
+            BINARIES=prebuilt
+            DIST=dist-commercial
           push: true
 
       # the orchestrator images are based on babymotte/worterbuch:<version>,

@@ -8,7 +8,7 @@ name: Build
 # upload: true and then feeds the very same zips into the GitHub release and
 # the docker images. Keep it the only place where release binaries are built.
 #
-# The variants are split into two jobs so that release.yml can build the docker
+# The variants are split into jobs so that release.yml can build the docker
 # images as soon as the binaries they need exist, without waiting for the
 # (slow) macOS builds: it calls this workflow once with variants: docker and
 # once with variants: rest.
@@ -53,8 +53,9 @@ jobs:
       matrix:
         # cross: true builds inside a cross-rs container (32 bit ARM, for
         # which there is no native runner)
-        # These end up in the docker images, see release.yml for the mapping to
-        # docker platforms when adding one.
+        # These end up in the docker images (default features: worterbuch,
+        # commercial: wb-pro), see release.yml for the mapping to docker
+        # platforms when adding one.
         include:
           - target: x86_64-unknown-linux-gnu
             image: ubuntu-24.04
@@ -71,6 +72,22 @@ jobs:
             cross: true
             args: ""
             label: ""
+            ext: ""
+          - target: x86_64-unknown-linux-gnu
+            image: ubuntu-24.04
+            args: "--features=commercial"
+            label: "commercial-"
+            ext: ""
+          - target: aarch64-unknown-linux-gnu
+            image: ubuntu-24.04-arm
+            args: "--features=commercial"
+            label: "commercial-"
+            ext: ""
+          - target: armv7-unknown-linux-gnueabihf
+            image: ubuntu-24.04
+            cross: true
+            args: "--features=commercial"
+            label: "commercial-"
             ext: ""
 
     steps: &steps
@@ -145,11 +162,6 @@ jobs:
             ext: ""
           - target: x86_64-unknown-linux-gnu
             image: ubuntu-24.04
-            args: "--features=commercial"
-            label: "commercial-"
-            ext: ""
-          - target: x86_64-unknown-linux-gnu
-            image: ubuntu-24.04
             args: "--no-default-features --features=commercial,redb,sqlite"
             label: "embedded-commercial-"
             ext: ""
@@ -157,11 +169,6 @@ jobs:
             image: ubuntu-24.04-arm
             args: "--no-default-features --features=redb,sqlite"
             label: "embedded-"
-            ext: ""
-          - target: aarch64-unknown-linux-gnu
-            image: ubuntu-24.04-arm
-            args: "--features=commercial"
-            label: "commercial-"
             ext: ""
           - target: aarch64-unknown-linux-gnu
             image: ubuntu-24.04-arm
