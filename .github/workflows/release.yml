@@ -173,8 +173,9 @@ jobs:
             DIST=dist-commercial
           push: true
 
-      # the orchestrator images are based on babymotte/worterbuch:<version>,
-      # so they have to be built after the one above has been pushed
+      # the orchestrator images are based on babymotte/worterbuch:<version>
+      # (wb-pro-* on babymotte/wb-pro:<version>), so they have to be built
+      # after those have been pushed
       - name: Docker meta (cluster orchestrator)
         id: meta-wbco
         uses: docker/metadata-action@v5
@@ -212,5 +213,49 @@ jobs:
           labels: ${{ steps.meta-wbro.outputs.labels }}
           build-args: |
             BINARIES=prebuilt
+            WORTERBUCH_VERSION=${{ env.WORTERBUCH_VERSION }}
+          push: true
+
+      - name: Docker meta (wb-pro cluster orchestrator)
+        id: meta-wbproco
+        uses: docker/metadata-action@v5
+        with:
+          images: babymotte/wb-pro-cluster-orchestrator
+          tags: *tags
+
+      - name: Build and push (wb-pro cluster orchestrator)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./worterbuch-cluster-orchestrator/docker/Dockerfile
+          platforms: ${{ env.PLATFORMS }}
+          tags: ${{ steps.meta-wbproco.outputs.tags }}
+          labels: ${{ steps.meta-wbproco.outputs.labels }}
+          build-args: |
+            BINARIES=prebuilt
+            DIST=dist-commercial
+            BASE_IMAGE=babymotte/wb-pro
+            WORTERBUCH_VERSION=${{ env.WORTERBUCH_VERSION }}
+          push: true
+
+      - name: Docker meta (wb-pro redundancy orchestrator)
+        id: meta-wbproro
+        uses: docker/metadata-action@v5
+        with:
+          images: babymotte/wb-pro-redundancy-orchestrator
+          tags: *tags
+
+      - name: Build and push (wb-pro redundancy orchestrator)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./worterbuch-redundancy-orchestrator/docker/Dockerfile
+          platforms: ${{ env.PLATFORMS }}
+          tags: ${{ steps.meta-wbproro.outputs.tags }}
+          labels: ${{ steps.meta-wbproro.outputs.labels }}
+          build-args: |
+            BINARIES=prebuilt
+            DIST=dist-commercial
+            BASE_IMAGE=babymotte/wb-pro
             WORTERBUCH_VERSION=${{ env.WORTERBUCH_VERSION }}
           push: true

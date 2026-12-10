@@ -17,8 +17,10 @@
 #   docker build -f worterbuch-redundancy-orchestrator/docker/Dockerfile --build-arg WORTERBUCH_VERSION=<version> .
 
 ARG WORTERBUCH_VERSION
+# image (without tag) this one is based on, e.g. babymotte/wb-pro
+ARG BASE_IMAGE=babymotte/worterbuch
 # source (default): compile inside the image build;
-# prebuilt: copy from dist/<TARGETPLATFORM>/ in the build context
+# prebuilt: copy from <DIST>/<TARGETPLATFORM>/ in the build context
 ARG BINARIES=source
 
 FROM rust:1-trixie AS wbro-chef
@@ -42,11 +44,12 @@ COPY --from=wbro-builder /app/target/release/worterbuch-redundancy-orchestrator 
 
 FROM scratch AS binaries-prebuilt
 ARG TARGETPLATFORM
-COPY dist/${TARGETPLATFORM}/worterbuch-redundancy-orchestrator /
+ARG DIST=dist
+COPY ${DIST}/${TARGETPLATFORM}/worterbuch-redundancy-orchestrator /
 
 FROM binaries-${BINARIES} AS binaries
 
-FROM babymotte/worterbuch:${WORTERBUCH_VERSION}
+FROM ${BASE_IMAGE}:${WORTERBUCH_VERSION}
 WORKDIR /app
 COPY --from=binaries --chmod=755 /worterbuch-redundancy-orchestrator /usr/local/bin/
 ENV WORTERBUCH_LOG=info,worterbuch_orchestrator_common::stats=warn
