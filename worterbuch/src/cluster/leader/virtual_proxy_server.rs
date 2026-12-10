@@ -34,7 +34,7 @@ use std::{
     net::SocketAddr,
     ops::ControlFlow,
 };
-use tokio::{spawn, sync::mpsc};
+use tokio::{spawn, sync::mpsc, time::Instant};
 use tosub::Subsystem;
 use totils::while_select;
 use tracing::{Level, debug, enabled, error, info, instrument, trace, warn};
@@ -77,6 +77,8 @@ pub struct VirtualProxyServer<'a> {
     pub config: Config,
     pub proxy_address: SocketAddr,
     pub send_tx: mpsc::Sender<VirtualServerMessage>,
+    /// when the end of the initial sync was sent, until the follower/proxy acknowledges it
+    pub sync_sent: Option<Instant>,
 }
 
 impl<'a> Drop for VirtualProxyServer<'a> {
@@ -155,7 +157,15 @@ impl<'a> VirtualProxyServer<'a> {
                 bail!("received handshake message from proxy after initial handshake");
             }
             ProxyMessage::InitAck => {
-                bail!("received initial sync ack from proxy after initial sync");
+                // the ack is informational only, changes are forwarded during the sync already
+                let Some(sent) = self.sync_sent.take() else {
+                    bail!("received more than one initial sync ack from follower/proxy");
+                };
+                info!(
+                    "Follower/proxy {} applied the initial sync {:?} after it was sent.",
+                    self.proxy_address,
+                    sent.elapsed()
+                );
             }
             ProxyMessage::Connected(Connected { mut client_info }) => {
                 let client_id = client_info.client_id;

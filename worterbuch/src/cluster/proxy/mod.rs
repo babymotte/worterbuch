@@ -24,10 +24,10 @@ use crate::{
     cluster::{
         LeaderState, Mode,
         protocol::{
-            Connected, Handshake, LeaderMessage, LeaderWelcome, ProxyHandshake, ProxyId,
-            ProxyMessage, locks::Locks,
+            ClusterStateChange, Connected, Handshake, LeaderMessage, LeaderWelcome,
+            ProxyHandshake, ProxyId, ProxyMessage, locks::Locks,
         },
-        proxy::connection::{LeaderConnection, PendingRequest},
+        proxy::connection::{LeaderConnection, PendingRequest, apply_leader_change},
         shutdown,
         sync::{IncrementalSync, SyncError},
     },
@@ -382,15 +382,30 @@ impl Proxy {
 
         self.send_handshake(welcome, proxy_request_tx).await?;
 
-        if let Err(result) = self
+        let pending_changes = match self
             .sync_with_leader(leader_address.clone(), lines, timeout)
             .await?
         {
-            trace!(exit = "establish_leader_session");
-            return Ok(Err(result));
-        }
+            Ok(it) => it,
+            Err(result) => {
+                trace!(exit = "establish_leader_session");
+                return Ok(Err(result));
+            }
+        };
 
-        // the leader only starts forwarding changes once we tell it we are ready for them
+        // changes the leader made during the sync must be applied before anything received later
+        info!(
+            "Applying {} change(s) received during the initial sync …",
+            pending_changes.len()
+        );
+        for change in pending_changes {
+            if let Err(e) = apply_leader_change(&mut self.worterbuch, change).await {
+                error!("Error applying change received during initial sync: {e}");
+            }
+        }
+        info!("Successfully synced with leader.");
+
+        // the ack is informational only, the leader forwards changes during the sync already
         proxy_request_tx.send(ProxyMessage::InitAck).await?;
 
         self.worterbuch
@@ -534,7 +549,7 @@ impl Proxy {
         leader_address: String,
         lines: &mut mpsc::Receiver<io::Result<Option<String>>>,
         timeout: Option<Duration>,
-    ) -> WorterbuchAppResult<Result<(), RunResult>> {
+    ) -> WorterbuchAppResult<Result<Vec<ClusterStateChange>, RunResult>> {
         trace!(enter = "sync_with_leader", leader_address);
         info!("Handshake complete. Waiting for initial sync message …");
 
@@ -549,7 +564,7 @@ impl Proxy {
             .await?;
         let mut persistence_interval = self.config.persistence_interval();
         let mut sync = IncrementalSync::new(true);
-        loop {
+        let pending_changes = loop {
             select! {
                 biased;
                 _ = self.subsys.shutdown_requested() => {
@@ -592,12 +607,12 @@ impl Proxy {
                     };
                     match recv {
                         Ok(Some(msg)) => match sync.process(msg, &mut self.worterbuch).await {
-                            Ok(Some(_)) => {
+                            Ok(Some(complete)) => {
                                 info!("Received initial sync from leader in {} chunk(s).", sync.chunks());
                                 // this also flushes persistence
                                 self.initial_sync().await?;
                                 persistence_interval.reset();
-                                break;
+                                break complete.pending_changes;
                             },
                             Ok(None) => continue,
                             Err(SyncError::Protocol(e)) => {
@@ -632,12 +647,10 @@ impl Proxy {
                     }
                 },
             };
-        }
-
-        info!("Successfully synced with leader.");
+        };
 
         trace!(exit = "sync_with_leader");
-        Ok(Ok(()))
+        Ok(Ok(pending_changes))
     }
 
     /// Completes the initial sync after the store has been synced with the leader.

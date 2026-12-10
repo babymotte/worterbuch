@@ -381,10 +381,24 @@ impl<V> Node<V> {
     /// Splits this tree into chunks of grafts. Each chunk contains at most `max_values` values,
     /// unless `max_values` is 0, which is treated as 1. Subtrees are only split up if they do not
     /// fit into a single chunk. There is always at least one chunk, even if the tree is empty.
+    #[cfg(test)]
     pub(crate) fn into_chunks(self, max_values: usize) -> Vec<Vec<Graft<V>>> {
+        let mut chunks = Vec::new();
+        self.chunk_into(max_values, |chunk| {
+            chunks.push(chunk);
+            true
+        });
+        chunks
+    }
+
+    /// Like [`Node::into_chunks`], but passes each chunk to `emit` as soon as it is complete, so
+    /// the chunks can be sent while the rest of the tree is still being split up. Stops as soon
+    /// as `emit` returns `false`.
+    pub(crate) fn chunk_into(self, max_values: usize, emit: impl FnMut(Vec<Graft<V>>) -> bool) {
         let mut chunker = Chunker {
             max_values: max_values.max(1),
-            chunks: Vec::new(),
+            emit,
+            aborted: false,
             current: Vec::new(),
             current_values: 0,
         };
@@ -401,7 +415,7 @@ impl<V> Node<V> {
         } else {
             chunker.add(Vec::new(), self);
         }
-        chunker.finish()
+        chunker.flush();
     }
 
     /// Places the graft's node at the graft's path, creating intermediate nodes as needed. If
@@ -450,15 +464,19 @@ impl<V> Node<V> {
     }
 }
 
-struct Chunker<V> {
+struct Chunker<V, F> {
     max_values: usize,
-    chunks: Vec<Vec<Graft<V>>>,
+    emit: F,
+    aborted: bool,
     current: Vec<Graft<V>>,
     current_values: usize,
 }
 
-impl<V> Chunker<V> {
+impl<V, F: FnMut(Vec<Graft<V>>) -> bool> Chunker<V, F> {
     fn add(&mut self, path: Vec<RegularKeySegment>, mut node: Node<V>) {
+        if self.aborted {
+            return;
+        }
         let values = node.count_values_up_to(self.max_values);
         if values == 0 {
             return;
@@ -513,15 +531,12 @@ impl<V> Chunker<V> {
     }
 
     fn flush(&mut self) {
-        if !self.current.is_empty() {
-            self.chunks.push(mem::take(&mut self.current));
+        if !self.aborted && !self.current.is_empty() {
             self.current_values = 0;
+            if !(self.emit)(mem::take(&mut self.current)) {
+                self.aborted = true;
+            }
         }
-    }
-
-    fn finish(mut self) -> Vec<Vec<Graft<V>>> {
-        self.flush();
-        self.chunks
     }
 }
 
@@ -1748,6 +1763,19 @@ mod test {
             );
             assert_eq!(reassemble(chunks, true), tree, "max_values={max_values}");
         }
+    }
+
+    #[test]
+    fn chunking_stops_when_receiver_is_gone() {
+        let total = chunking_test_tree().into_chunks(3).len();
+        assert!(total > 3);
+
+        let mut emitted = 0;
+        chunking_test_tree().chunk_into(3, |_| {
+            emitted += 1;
+            emitted < 2
+        });
+        assert_eq!(emitted, 2);
     }
 
     #[test]

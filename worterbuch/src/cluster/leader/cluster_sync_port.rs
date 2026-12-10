@@ -244,6 +244,7 @@ impl SyncClientHandler {
             config: self.config.clone(),
             proxy_address: self.follower_addr,
             send_tx,
+            sync_sent: None,
         };
         let mut proxy_id = None;
 
@@ -291,22 +292,20 @@ impl SyncClientHandler {
             .into_diagnostic()
             .wrap_err("failed to forward follower connected event")?;
 
-        let (state, commands) = sync_rx.await.into_diagnostic()?;
+        let (state, mut commands) = sync_rx.await.into_diagnostic()?;
 
-        self.send_initial_state(
+        // changes made after the snapshot was taken are interleaved with the snapshot, so the
+        // leader never has to wait for the follower/proxy to complete the sync
+        send_initial_state(
             proxy_server.subsys,
             &mut socket_tx,
             self.follower_addr,
             &self.config,
             state,
+            &mut commands,
         )
         .await?;
-
-        // changes are only forwarded once the follower/proxy has actually applied the initial
-        // sync, since it may still be busy with that long after we sent the last chunk
-        let early_messages = self
-            .wait_for_sync_ack(proxy_server.subsys, &mut proxy_messages)
-            .await?;
+        proxy_server.sync_sent = Some(Instant::now());
 
         let follower_addr = self.follower_addr;
         let config = self.config.clone();
@@ -332,17 +331,6 @@ impl SyncClientHandler {
                 }
             },
         );
-
-        for line in early_messages {
-            if proxy_server
-                .process_proxy_message(Ok(Some(line)), self.follower_addr)
-                .await
-                .wrap_err("error processing proxy message")?
-                .is_break()
-            {
-                return Ok(());
-            }
-        }
 
         while_select! {
             _ = proxy_server.subsys.shutdown_requested() => break,
@@ -566,105 +554,114 @@ impl SyncClientHandler {
         Ok(())
     }
 
-    async fn send_initial_state(
-        &self,
-        subsys: &Subsystem,
-        tcp_stream: &mut BufWriter<OwnedWriteHalf>,
-        follower: SocketAddr,
-        config: &Config,
-        state: StateSync,
-    ) -> miette::Result<()> {
-        trace!(enter = "send_initial_state");
-        let chunk_size = config.initial_sync_chunk_size;
-        // splitting up a large store takes a while, so don't do it on the async runtime
-        let messages = spawn_blocking(move || state.into_messages(chunk_size))
-            .await
-            .into_diagnostic()
-            .wrap_err("failed to split up state for initial sync")?;
-        let total = messages.len();
-        info!(
-            "Sending current state to follower/proxy {follower} in {} chunk(s) …",
-            total.saturating_sub(2)
-        );
-        for (i, msg) in messages.into_iter().enumerate() {
-            write_line_and_flush(
-                || subsys.shutdown_requested(),
-                msg,
-                tcp_stream,
-                config.send_timeout,
-            )
-            .await
-            .into_diagnostic()
-            .wrap_err_with(|| {
-                format!(
-                    "could not send current state to follower/proxy {follower} (message {}/{total})",
-                    i + 1
-                )
-            })?;
-        }
-        info!("Current state sent to follower/proxy {follower}.");
-        trace!(exit = "send_initial_state");
-        Ok(())
-    }
-
-    /// Waits until the follower/proxy acknowledges that it has applied the initial sync. Any
-    /// other messages received in the meantime are returned, so they can be processed afterwards.
-    async fn wait_for_sync_ack(
-        &self,
-        subsys: &Subsystem,
-        proxy_messages: &mut Lines<BufReader<OwnedReadHalf>>,
-    ) -> miette::Result<Vec<String>> {
-        let follower = self.follower_addr;
-        let timeout = self.config.initial_sync_ack_timeout;
-        info!("Waiting for follower/proxy {follower} to apply the initial sync …");
-        let start = Instant::now();
-        let mut early_messages = Vec::new();
-
-        let wait = async {
-            loop {
-                let line = proxy_messages
-                    .next_line()
-                    .await
-                    .into_diagnostic()
-                    .wrap_err_with(|| {
-                        format!("error receiving initial sync ack from follower/proxy {follower}")
-                    })?;
-                let Some(line) = line else {
-                    bail!(
-                        "follower/proxy {follower} closed the connection before acknowledging the initial sync"
-                    );
-                };
-                match serde_json::from_str::<ProxyMessage>(&line) {
-                    Ok(ProxyMessage::InitAck) => return Ok(()),
-                    // anything else (including invalid messages) is processed (or rejected) as
-                    // usual once the sync is complete
-                    _ => early_messages.push(line),
-                }
-            }
-        };
-
-        select! {
-            _ = subsys.shutdown_requested() => {
-                bail!("shut down before follower/proxy {follower} acknowledged the initial sync");
-            },
-            res = tokio::time::timeout(timeout, wait) => match res {
-                Ok(res) => res?,
-                Err(_) => {
-                    bail!("follower/proxy {follower} did not acknowledge the initial sync within {timeout:?}");
-                },
-            },
-        }
-
-        info!(
-            "Follower/proxy {follower} applied the initial sync {:?} after it was sent.",
-            start.elapsed()
-        );
-        Ok(early_messages)
-    }
-
     fn requires_authentication(&self) -> bool {
         self.config.auth_token_key.is_some()
     }
+}
+
+/// Sends the initial sync to a follower/proxy. Changes the leader makes in the meantime (i.e.
+/// after `state` was taken) are forwarded as they come in, interleaved with the chunks of the
+/// snapshot, so the leader is never blocked by a full change channel while a follower/proxy syncs.
+/// The follower/proxy queues them and applies them once the snapshot is complete.
+pub(crate) async fn send_initial_state(
+    subsys: &Subsystem,
+    socket_tx: &mut BufWriter<OwnedWriteHalf>,
+    follower: SocketAddr,
+    config: &Config,
+    state: StateSync,
+    commands: &mut ClusterStateChangeReceiver,
+) -> miette::Result<()> {
+    trace!(enter = "send_initial_state");
+    let (start, store) = state.split();
+    let chunk_size = config.initial_sync_chunk_size;
+    // at most this many changes are forwarded between two chunks; that is enough to never let the
+    // change channel fill up while a chunk is sent, but the sync still makes progress under load
+    let max_changes_per_chunk = config.channel_buffer_size.max(1);
+
+    info!("Sending current state to follower/proxy {follower} …");
+
+    write_line_and_flush(
+        || subsys.shutdown_requested(),
+        LeaderMessage::InitStart(start),
+        socket_tx,
+        config.send_timeout,
+    )
+    .await
+    .into_diagnostic()
+    .wrap_err_with(|| format!("could not start initial sync with follower/proxy {follower}"))?;
+
+    // splitting up a large store takes a while, so don't do it on the async runtime; chunks are
+    // sent while the rest of the store is still being split up
+    let (chunk_tx, mut chunk_rx) = mpsc::channel(2);
+    let chunker = spawn_blocking(move || {
+        store.chunk_into(chunk_size, |chunk| chunk_tx.blocking_send(chunk).is_ok())
+    });
+
+    let mut chunks = 0usize;
+    let mut changes = 0usize;
+    let mut changes_since_chunk = 0usize;
+
+    loop {
+        select! {
+            biased;
+            _ = subsys.shutdown_requested() => {
+                bail!("shut down during initial sync with follower/proxy {follower}");
+            },
+            recv = commands.recv(), if changes_since_chunk < max_changes_per_chunk => {
+                let Some(change) = recv else {
+                    bail!("change channel of follower/proxy {follower} closed during initial sync");
+                };
+                write_line_and_flush(
+                    || subsys.shutdown_requested(),
+                    LeaderMessage::Mut(change),
+                    socket_tx,
+                    config.send_timeout,
+                )
+                .await
+                .into_diagnostic()
+                .wrap_err_with(|| format!("could not forward change to follower/proxy {follower} during initial sync"))?;
+                changes += 1;
+                changes_since_chunk += 1;
+            },
+            recv = chunk_rx.recv() => {
+                let Some(chunk) = recv else {
+                    break;
+                };
+                chunks += 1;
+                write_line_and_flush(
+                    || subsys.shutdown_requested(),
+                    LeaderMessage::InitChunk(chunk),
+                    socket_tx,
+                    config.send_timeout,
+                )
+                .await
+                .into_diagnostic()
+                .wrap_err_with(|| format!("could not send current state to follower/proxy {follower} (chunk {chunks})"))?;
+                changes_since_chunk = 0;
+            },
+        }
+    }
+
+    chunker
+        .await
+        .into_diagnostic()
+        .wrap_err("failed to split up state for initial sync")?;
+
+    write_line_and_flush(
+        || subsys.shutdown_requested(),
+        LeaderMessage::InitEnd,
+        socket_tx,
+        config.send_timeout,
+    )
+    .await
+    .into_diagnostic()
+    .wrap_err_with(|| format!("could not complete initial sync with follower/proxy {follower}"))?;
+
+    info!(
+        "Current state sent to follower/proxy {follower} in {chunks} chunk(s), interleaved with {changes} change(s)."
+    );
+    trace!(exit = "send_initial_state");
+    Ok(())
 }
 
 async fn forward_messages_to_proxy(
@@ -749,4 +746,132 @@ async fn forward_response_to_proxy(
 
     trace!(exit = "forward_response_to_proxy");
     Ok(ControlFlow::Continue(()))
+}
+
+#[cfg(test)]
+mod test {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::cluster::protocol::ClientWriteCommand;
+    use worterbuch_common::{
+        INTERNAL_CLIENT_ID,
+        protocol::v1::{InternalAction, Trace},
+    };
+
+    fn change(i: usize) -> ClusterStateChange {
+        ClusterStateChange {
+            command: ClientWriteCommand::Set(format!("changed/{i}"), json!(i)),
+            client_id: INTERNAL_CLIENT_ID,
+            trace: Trace::InternalAction(InternalAction::LeaderSync),
+        }
+    }
+
+    async fn interleaved_sync(subsys: Subsystem) -> miette::Result<()> {
+        let res = interleaved_sync_inner(&subsys).await;
+        subsys.request_global_shutdown();
+        res
+    }
+
+    async fn interleaved_sync_inner(subsys: &Subsystem) -> miette::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.into_diagnostic()?;
+        let addr = listener.local_addr().into_diagnostic()?;
+        let client = TcpStream::connect(addr).await.into_diagnostic()?;
+        let (server, _) = listener.accept().await.into_diagnostic()?;
+        let (_server_rx, server_tx) = server.into_split();
+        let mut socket_tx = BufWriter::new(server_tx);
+
+        let reader = tokio::spawn(async move {
+            let mut lines = BufReader::new(client).lines();
+            let mut messages = Vec::new();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let msg: LeaderMessage = serde_json::from_str(&line).unwrap();
+                let end = matches!(msg, LeaderMessage::InitEnd);
+                messages.push(msg);
+                if end {
+                    break;
+                }
+            }
+            messages
+        });
+
+        let mut config = Config::new(None).await.into_diagnostic()?;
+        config.initial_sync_chunk_size = 1;
+        config.channel_buffer_size = 3;
+
+        let data: HashMap<String, serde_json::Value> =
+            (0..20).map(|i| (format!("k/{i}"), json!(i))).collect();
+        let state = StateSync {
+            store: crate::store::dummy_state_store(&data).store,
+            grave_goods: HashMap::new(),
+            last_wills: HashMap::new(),
+        };
+
+        // more changes than fit between two chunks are already waiting when the sync starts
+        let total_changes = 30;
+        let (commands_tx, mut commands) = mpsc::channel(total_changes);
+        for i in 0..total_changes {
+            commands_tx.send(change(i)).await.unwrap();
+        }
+
+        send_initial_state(subsys, &mut socket_tx, addr, &config, state, &mut commands).await?;
+        drop(commands_tx);
+
+        let messages = reader.await.into_diagnostic()?;
+        assert!(matches!(messages.first(), Some(LeaderMessage::InitStart(_))));
+        assert!(matches!(messages.last(), Some(LeaderMessage::InitEnd)));
+
+        let mut changes = Vec::new();
+        let mut changes_since_chunk = 0;
+        let mut chunks = 0;
+        let mut chunks_after_last_change = 0;
+        for msg in &messages[1..messages.len() - 1] {
+            match msg {
+                LeaderMessage::Mut(ClusterStateChange {
+                    command: ClientWriteCommand::Set(key, _),
+                    ..
+                }) => {
+                    changes.push(key.clone());
+                    changes_since_chunk += 1;
+                    chunks_after_last_change = 0;
+                    assert!(changes_since_chunk <= config.channel_buffer_size);
+                }
+                LeaderMessage::InitChunk(_) => {
+                    chunks += 1;
+                    chunks_after_last_change += 1;
+                    changes_since_chunk = 0;
+                }
+                msg => panic!("unexpected message {msg:?}"),
+            }
+        }
+
+        // all changes were forwarded in order, interleaved with the chunks
+        assert_eq!(
+            changes,
+            (0..total_changes)
+                .map(|i| format!("changed/{i}"))
+                .collect::<Vec<_>>()
+        );
+        assert!(chunks >= 20);
+        assert!(chunks_after_last_change > 0);
+        assert!(chunks_after_last_change < chunks);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn changes_are_interleaved_with_initial_sync() {
+        // the root system turns errors and panics into an exit code, so the result is passed out
+        // separately; a panic drops the sender
+        let (result_tx, result_rx) = oneshot::channel();
+        let _ = tosub::build_default_root("changes_are_interleaved_with_initial_sync")
+            .start(move |s| async move {
+                let _ = result_tx.send(interleaved_sync(s).await);
+            })
+            .await;
+        result_rx
+            .await
+            .expect("test panicked")
+            .expect("test failed");
+    }
 }

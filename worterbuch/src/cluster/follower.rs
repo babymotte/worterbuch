@@ -26,7 +26,7 @@ use crate::{
             LeaderMessage, LeaderWelcome, ProxyMessage,
         },
         shutdown,
-        sync::{IncrementalSync, SyncError},
+        sync::{IncrementalSync, SyncComplete, SyncError},
     },
     error::{IntoWbAppResult, WorterbuchAppError, WorterbuchAppResult, WrappedResult},
     persistence::unlock_persistence,
@@ -145,7 +145,10 @@ pub(crate) async fn run(
     info!("Handshake complete. Waiting for initial sync message …");
 
     let mut sync = IncrementalSync::new(false);
-    let start = loop {
+    let SyncComplete {
+        start,
+        pending_changes,
+    } = loop {
         // initial sync chunks may be large and take a while to parse, so we don't want to do
         // that on the async runtime
         let Some(recv) = receive_msg_blocking(&mut line_rx, timeout)
@@ -191,6 +194,16 @@ pub(crate) async fn run(
         .await
         .into_wb_app_result()
         .wrap("failed to perform initial sync")?;
+    // changes the leader made during the sync must be applied before anything received later
+    info!(
+        "Applying {} change(s) received during the initial sync …",
+        pending_changes.len()
+    );
+    for change in pending_changes {
+        process_leader_message(LeaderMessage::Mut(change), &mut worterbuch)
+            .await
+            .wrap("failed to apply change received during initial sync")?;
+    }
     persistence_interval.reset();
     worterbuch
         .flush_unless_continuous()
@@ -199,7 +212,7 @@ pub(crate) async fn run(
         .wrap("failed to flush worterbuch")?;
     info!("Successfully synced with leader.");
 
-    // the leader only starts forwarding changes once we tell it we are ready for them
+    // the ack is informational only, the leader forwards changes during the sync already
     if follower_request_tx
         .send(ProxyMessage::InitAck)
         .await

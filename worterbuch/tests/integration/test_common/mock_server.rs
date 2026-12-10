@@ -43,9 +43,10 @@ use worterbuch::{
 };
 use worterbuch_client::ClientInfo;
 use worterbuch_common::{
-    ClientId,
+    ClientId, INTERNAL_CLIENT_ID,
     protocol::v1::{
-        Ack, ClientMessage, Key, Method, ServerMessage, Set, Trace, TransactionId, Value,
+        Ack, ClientMessage, InternalAction, Key, Method, ServerMessage, Set, Trace,
+        TransactionId, Value,
     },
     socket::{TcpSocketConfig, create_tcp_server_socket},
     write_line_and_flush,
@@ -198,14 +199,27 @@ async fn perform_handshake(
         handshake.version
     );
 
-    let state = {
+    let (state, existing) = {
         let lock = state.lock().expect("mutex poisoned");
-        dummy_state_store(&lock)
+        let existing = lock.iter().next().map(|(k, v)| (k.clone(), v.clone()));
+        (dummy_state_store(&lock), existing)
     };
 
     // use a tiny chunk size so the tests exercise syncs that consist of multiple chunks
-    for msg in state.into_messages(2) {
+    for (i, msg) in state.into_messages(2).into_iter().enumerate() {
         send(subsys, msg, tx).await?;
+        // a real leader interleaves changes made during the sync with the chunks; re-setting an
+        // existing value exercises that without changing the state the tests expect
+        if i == 1
+            && let Some((key, value)) = &existing
+        {
+            let change = LeaderMessage::Mut(ClusterStateChange {
+                command: ClientWriteCommand::Set(key.clone(), value.clone()),
+                client_id: INTERNAL_CLIENT_ID,
+                trace: Trace::InternalAction(InternalAction::LeaderSync),
+            });
+            send(subsys, change, tx).await?;
+        }
     }
 
     Ok(handshake)

@@ -2621,6 +2621,137 @@ mod test {
         }
     }
 
+    fn change(command: ClientWriteCommand) -> LeaderMessage {
+        LeaderMessage::Mut(ClusterStateChange {
+            command,
+            client_id: INTERNAL_CLIENT_ID,
+            trace: Trace::InternalAction(InternalAction::LeaderSync),
+        })
+    }
+
+    #[tokio::test]
+    async fn changes_received_during_sync_are_applied_after_the_snapshot() {
+        for proxy in [true, false] {
+            for chunk_size in [1, 2, 100] {
+                let mut config = Config::new(None).await.unwrap();
+                config.use_persistence = false;
+                let mut wb = Worterbuch::with_config(config);
+                wb.store.reset(tree_from(&[("a/old", json!(1))]));
+
+                let state = StateSync {
+                    store: tree_from(&[
+                        ("a/new", json!(3)),
+                        ("b/c", json!(4)),
+                        ("x/1", json!(5)),
+                        ("x/2", json!(6)),
+                        ("z/last", json!(7)),
+                    ]),
+                    grave_goods: HashMap::new(),
+                    last_wills: HashMap::new(),
+                };
+                let mut messages = state.into_messages(chunk_size).into_iter();
+
+                let mut sync = IncrementalSync::new(proxy);
+                // start the sync, then receive all changes before any chunk, so every chunk
+                // arrives after the changes that were made after its snapshot was taken
+                let start = messages.next().unwrap();
+                assert!(sync.process(start, &mut wb).await.unwrap().is_none());
+                for command in [
+                    // a key that is only sent in a later chunk
+                    ClientWriteCommand::Set("b/c".to_owned(), json!(40)),
+                    ClientWriteCommand::Delete("a/new".to_owned()),
+                    ClientWriteCommand::PDelete("x/#".to_owned()),
+                    // a key the snapshot doesn't contain; a full graft of the root must not
+                    // remove it
+                    ClientWriteCommand::Set("m/created".to_owned(), json!(8)),
+                    ClientWriteCommand::Set("b/c".to_owned(), json!(41)),
+                ] {
+                    assert!(sync.process(change(command), &mut wb).await.unwrap().is_none());
+                }
+                // nothing is applied until the snapshot is complete
+                assert!(wb.get(&"m/created".to_owned()).is_err());
+
+                let mut complete = None;
+                for msg in messages {
+                    assert!(complete.is_none(), "sync finished before last message");
+                    complete = sync.process(msg, &mut wb).await.unwrap();
+                }
+                let complete = complete.expect("sync did not finish");
+
+                // the snapshot is exactly the leader's state when the sync started
+                assert_eq!(
+                    wb.store.data(),
+                    &tree_from(&[
+                        ("a/new", json!(3)),
+                        ("b/c", json!(4)),
+                        ("x/1", json!(5)),
+                        ("x/2", json!(6)),
+                        ("z/last", json!(7)),
+                    ]),
+                    "proxy={proxy}, chunk_size={chunk_size}"
+                );
+
+                // changes come out in the order they were made
+                let commands: Vec<_> = complete
+                    .pending_changes
+                    .iter()
+                    .map(|c| format!("{:?}", c.command))
+                    .collect();
+                assert_eq!(commands.len(), 5);
+                assert!(commands[0].contains("40") && commands[4].contains("41"));
+
+                for change in complete.pending_changes {
+                    let ClusterStateChange {
+                        command,
+                        client_id,
+                        trace,
+                    } = change;
+                    match command {
+                        ClientWriteCommand::Set(key, value) => {
+                            wb.internal_set(key, value, client_id, trace, true).await
+                        }
+                        ClientWriteCommand::Delete(key) => {
+                            wb.internal_delete(key, client_id, trace).await.map(|_| ())
+                        }
+                        ClientWriteCommand::PDelete(pattern) => wb
+                            .internal_pdelete(pattern, client_id, trace)
+                            .await
+                            .map(|_| ()),
+                        _ => unreachable!(),
+                    }
+                    .unwrap();
+                }
+
+                assert_eq!(
+                    wb.store.data(),
+                    &tree_from(&[
+                        ("b/c", json!(41)),
+                        ("m/created", json!(8)),
+                        ("z/last", json!(7)),
+                    ]),
+                    "proxy={proxy}, chunk_size={chunk_size}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn changes_before_sync_start_are_rejected() {
+        let mut config = Config::new(None).await.unwrap();
+        config.use_persistence = false;
+        let mut wb = Worterbuch::with_config(config);
+
+        let mut sync = IncrementalSync::new(true);
+        assert!(matches!(
+            sync.process(
+                change(ClientWriteCommand::Set("a".to_owned(), json!(1))),
+                &mut wb
+            )
+            .await,
+            Err(SyncError::Protocol(_))
+        ));
+    }
+
     #[tokio::test]
     async fn incremental_sync_rejects_unexpected_messages() {
         let mut config = Config::new(None).await.unwrap();

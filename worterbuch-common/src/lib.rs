@@ -774,11 +774,19 @@ pub fn parse_msg<T: DeserializeOwned>(json: &str) -> ConnectionResult<T> {
     Ok(sm?)
 }
 
+/// Messages shorter than this are parsed right away, since handing them to the blocking thread
+/// pool would take longer than parsing them.
+const BLOCKING_PARSE_THRESHOLD: usize = 64 * 1024;
+
 /// Runs [`parse_msg`] on tokio's blocking thread pool. The JSON string is also dropped there, so
-/// freeing a large message does not block the async runtime either.
+/// freeing a large message does not block the async runtime either. Small messages are parsed
+/// right away.
 pub async fn parse_msg_blocking<T: DeserializeOwned + Send + 'static>(
     json: String,
 ) -> ConnectionResult<T> {
+    if json.len() < BLOCKING_PARSE_THRESHOLD {
+        return parse_msg(&json);
+    }
     let span = Span::current();
     tokio::task::spawn_blocking(move || span.in_scope(|| parse_msg(&json)))
         .await

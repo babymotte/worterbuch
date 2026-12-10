@@ -19,7 +19,7 @@
 
 use crate::{
     Worterbuch,
-    cluster::protocol::{InitStart, LeaderMessage},
+    cluster::protocol::{ClusterStateChange, InitStart, LeaderMessage},
     store::{Graft, StoreNode},
 };
 use std::fmt;
@@ -48,18 +48,33 @@ impl From<WorterbuchError> for SyncError {
     }
 }
 
+/// The result of a completed initial sync.
+#[derive(Debug)]
+pub(crate) struct SyncComplete {
+    /// grave goods and last wills received from the leader
+    pub start: InitStart,
+    /// changes the leader made after taking the snapshot that was transferred, in the order the
+    /// leader made them; they must be applied (in order) before any later leader message
+    pub pending_changes: Vec<ClusterStateChange>,
+}
+
 /// Applies the initial sync messages received from the leader to the local store as they arrive.
 ///
 /// All chunks except the `$SYS` subtree are applied to the store immediately, so there is no
 /// long-running step at the end that would keep the follower/proxy from reading from the leader's
 /// socket. The `$SYS` subtree is collected and applied once the sync is complete, since it needs
 /// to be merged with the local one (see [`Worterbuch::finish_sync`]).
+///
+/// The leader forwards changes it makes during the sync interleaved with the chunks. These are
+/// queued and handed out once the snapshot is complete, since applying them earlier could let a
+/// later chunk overwrite them with older data.
 pub(crate) struct IncrementalSync {
     /// proxies keep the local parts of their `$SYS` subtree and notify subscribers of changes
     proxy: bool,
     start: Option<InitStart>,
     sys: Option<StoreNode>,
     chunks: usize,
+    pending_changes: Vec<ClusterStateChange>,
 }
 
 impl IncrementalSync {
@@ -69,17 +84,18 @@ impl IncrementalSync {
             start: None,
             sys: None,
             chunks: 0,
+            pending_changes: Vec::new(),
         }
     }
 
     /// Processes the next message received from the leader. Returns the grave goods and last
-    /// wills received from the leader once the sync is complete, `None` if more messages are
-    /// expected.
+    /// wills received from the leader and the changes that need to be applied once the sync is
+    /// complete, `None` if more messages are expected.
     pub(crate) async fn process(
         &mut self,
         msg: LeaderMessage,
         worterbuch: &mut Worterbuch,
-    ) -> Result<Option<InitStart>, SyncError> {
+    ) -> Result<Option<SyncComplete>, SyncError> {
         match (msg, &self.start) {
             (LeaderMessage::InitStart(start), None) => {
                 worterbuch.begin_sync().await?;
@@ -95,11 +111,18 @@ impl IncrementalSync {
                 worterbuch.apply_sync_chunk(grafts, self.proxy).await?;
                 Ok(None)
             }
+            (LeaderMessage::Mut(change), Some(_)) => {
+                self.pending_changes.push(change);
+                Ok(None)
+            }
             (LeaderMessage::InitEnd, Some(_)) => {
                 worterbuch
                     .finish_sync(self.sys.take(), self.proxy, self.proxy)
                     .await?;
-                Ok(self.start.take())
+                Ok(self.start.take().map(|start| SyncComplete {
+                    start,
+                    pending_changes: std::mem::take(&mut self.pending_changes),
+                }))
             }
             (msg, None) => Err(SyncError::Protocol(format!(
                 "expected start of initial sync, but got something different: {msg:?}"

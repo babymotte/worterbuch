@@ -223,42 +223,7 @@ impl<'a> LeaderConnection<'a> {
                 trace!(exit = "process_leader_message");
                 bail!("already synced");
             }
-            LeaderMessage::Mut(ClusterStateChange {
-                command,
-                trace,
-                client_id,
-            }) => match command {
-                ClientWriteCommand::Set(key, value) => {
-                    self.worterbuch
-                        .internal_set(key, value, client_id, trace, true)
-                        .await
-                }
-                ClientWriteCommand::CSet(key, value, versions) => {
-                    self.worterbuch
-                        .internal_cset(key, value, versions, client_id, trace, true)
-                        .await
-                }
-                ClientWriteCommand::Delete(key) => self
-                    .worterbuch
-                    .internal_delete(key, client_id, trace)
-                    .await
-                    .map(|_| ()),
-                ClientWriteCommand::PDelete(pattern) => self
-                    .worterbuch
-                    .internal_pdelete(pattern, client_id, trace)
-                    .await
-                    .map(|_| ()),
-                ClientWriteCommand::Publish(key, value) => {
-                    self.worterbuch
-                        .internal_publish(key, value, client_id, trace)
-                        .await
-                }
-                ClientWriteCommand::Import(persisted_store) => self
-                    .worterbuch
-                    .internal_import(persisted_store, client_id, trace)
-                    .await
-                    .map(|_| ()),
-            },
+            LeaderMessage::Mut(change) => apply_leader_change(self.worterbuch, change).await,
             LeaderMessage::ClientResponse(client_id, server_message) => {
                 self.forward_leader_response(client_id, server_message)
                     .await
@@ -995,5 +960,46 @@ impl<'a> LeaderConnection<'a> {
         trace!("ClientResponseInterests: {:#?}", self.response_interests);
 
         tx
+    }
+}
+
+/// Applies a change the leader forwarded to the local store.
+pub(crate) async fn apply_leader_change(
+    worterbuch: &mut Worterbuch,
+    change: ClusterStateChange,
+) -> WorterbuchResult<()> {
+    let ClusterStateChange {
+        command,
+        trace,
+        client_id,
+    } = change;
+    match command {
+        ClientWriteCommand::Set(key, value) => {
+            worterbuch
+                .internal_set(key, value, client_id, trace, true)
+                .await
+        }
+        ClientWriteCommand::CSet(key, value, versions) => {
+            worterbuch
+                .internal_cset(key, value, versions, client_id, trace, true)
+                .await
+        }
+        ClientWriteCommand::Delete(key) => worterbuch
+            .internal_delete(key, client_id, trace)
+            .await
+            .map(|_| ()),
+        ClientWriteCommand::PDelete(pattern) => worterbuch
+            .internal_pdelete(pattern, client_id, trace)
+            .await
+            .map(|_| ()),
+        ClientWriteCommand::Publish(key, value) => {
+            worterbuch
+                .internal_publish(key, value, client_id, trace)
+                .await
+        }
+        ClientWriteCommand::Import(persisted_store) => worterbuch
+            .internal_import(persisted_store, client_id, trace)
+            .await
+            .map(|_| ()),
     }
 }

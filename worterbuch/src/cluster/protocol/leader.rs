@@ -55,15 +55,26 @@ impl StateSync {
     /// Splits the state into the messages of the initial sync protocol. Each chunk contains at
     /// most `chunk_size` values.
     pub fn into_messages(self, chunk_size: usize) -> Vec<LeaderMessage> {
-        let chunks = self.store.into_chunks(chunk_size);
-        let mut messages = Vec::with_capacity(chunks.len() + 2);
-        messages.push(LeaderMessage::InitStart(InitStart {
-            grave_goods: self.grave_goods,
-            last_wills: self.last_wills,
-        }));
-        messages.extend(chunks.into_iter().map(LeaderMessage::InitChunk));
+        let (start, store) = self.split();
+        let mut messages = vec![LeaderMessage::InitStart(start)];
+        store.chunk_into(chunk_size, |chunk| {
+            messages.push(LeaderMessage::InitChunk(chunk));
+            true
+        });
         messages.push(LeaderMessage::InitEnd);
         messages
+    }
+
+    /// Splits the state into the payload of the [`LeaderMessage::InitStart`] message and the
+    /// store, which is sent in chunks.
+    pub fn split(self) -> (InitStart, StoreNode) {
+        (
+            InitStart {
+                grave_goods: self.grave_goods,
+                last_wills: self.last_wills,
+            },
+            self.store,
+        )
     }
 }
 
