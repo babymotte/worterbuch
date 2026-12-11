@@ -74,6 +74,8 @@ spec:
               value: "{{ $.Values.negotiation.negotiationTimeout }}"
             - name: WBREDUNDANCY_SPLIT_BRAIN_CHECK_INTERVAL
               value: "{{ $.Values.negotiation.splitBrainCheckInterval }}"
+            - name: WBREDUNDANCY_LEADER_YIELD_WINDOW
+              value: "{{ $.Values.negotiation.leaderYieldWindow }}"
             {{- with $.Values.telemetry.endpoint.grpc }}
             - name: WBREDUNDANCY_OTLP_GRPC_ENDPOINT
               value: {{ . }}

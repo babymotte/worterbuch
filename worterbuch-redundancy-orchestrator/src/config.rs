@@ -82,6 +82,15 @@ struct Args {
         default_value_t = 2000
     )]
     split_brain_check_interval: u64,
+    /// Time window after taking the lead during which an instance gives up the lead again if a split
+    /// brain is detected and the other instance has been leading for longer than this window, even
+    /// if it is the primary (in ms, 0 disables this and the secondary always steps down)
+    #[arg(
+        long,
+        env = "WBREDUNDANCY_LEADER_YIELD_WINDOW",
+        default_value_t = 60000
+    )]
+    leader_yield_window: u64,
     /// Path to the worterbuch executable. If omitted, it will be looked up from the environment's PATH
     #[arg(
         long,
@@ -120,6 +129,7 @@ pub struct Config {
     pub connect_timeout: Duration,
     pub negotiation_timeout: Duration,
     pub split_brain_check_interval: Duration,
+    pub leader_yield_window: Duration,
     pub worterbuch_executable: String,
     pub stats_port: u16,
 }
@@ -159,6 +169,7 @@ pub async fn instrument_and_load_config(subsys: &Subsystem) -> Result<Config> {
         connect_timeout: Duration::from_millis(args.connect_timeout),
         negotiation_timeout: Duration::from_millis(args.negotiation_timeout),
         split_brain_check_interval: Duration::from_millis(args.split_brain_check_interval),
+        leader_yield_window: Duration::from_millis(args.leader_yield_window),
         worterbuch_executable: args.worterbuch_executable,
         stats_port: args.stats_port,
     })

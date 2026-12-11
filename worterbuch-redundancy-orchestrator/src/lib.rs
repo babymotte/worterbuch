@@ -46,7 +46,7 @@ mod protocol;
 
 use config::{Config, Role, instrument_and_load_config};
 use miette::{Context, Result, bail, miette};
-use protocol::{Mode, query_peer_mode, start_server};
+use protocol::{Mode, query_peer, start_server};
 use std::{
     net::SocketAddr,
     sync::{Arc, Mutex},
@@ -55,6 +55,7 @@ use std::{
 use tokio::{
     net::lookup_host,
     select,
+    sync::Notify,
     time::{MissedTickBehavior, interval, sleep},
 };
 use tosub::Subsystem;
@@ -87,31 +88,111 @@ impl From<Decision> for Mode {
     }
 }
 
+/// How a split brain (both instances leading) is resolved from one instance's point of view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SplitBrainResolution {
+    StepDown,
+    KeepLeading,
+}
+
+/// Decides whether this instance steps down when both instances are leading.
+///
+/// Both instances evaluate this with their own and the peer's leader duration, and come to
+/// complementary conclusions:
+/// - If exactly one of the two took the lead less than `yield_window` ago, that one steps down,
+///   even if it is the primary. This prevents a primary that took the lead because of a flaky
+///   network from kicking out an established secondary leader.
+/// - Otherwise (both or neither are within the window) the secondary steps down, since the
+///   primary is the preferred leader.
+fn resolve_split_brain(
+    own_role: Role,
+    own_leader_for: Duration,
+    peer_leader_for: Option<Duration>,
+    yield_window: Duration,
+) -> SplitBrainResolution {
+    if let Some(peer_leader_for) = peer_leader_for {
+        let own_is_new = own_leader_for < yield_window;
+        let peer_is_new = peer_leader_for < yield_window;
+        if own_is_new != peer_is_new {
+            return if own_is_new {
+                SplitBrainResolution::StepDown
+            } else {
+                SplitBrainResolution::KeepLeading
+            };
+        }
+    }
+
+    match own_role {
+        Role::Primary => SplitBrainResolution::KeepLeading,
+        Role::Secondary => SplitBrainResolution::StepDown,
+    }
+}
+
+fn secs(duration: Duration) -> String {
+    format!("{:.1}s", duration.as_secs_f64())
+}
+
 #[derive(Debug)]
 struct ModeStateInner {
     mode: Mode,
     promised_to_follow: bool,
+    /// When we took the lead, if we are leader.
+    leader_since: Option<Instant>,
+    /// Signals the current leadership term to step down; a fresh one for every term, so a signal
+    /// can never leak into the next term.
+    step_down: Option<Arc<Notify>>,
+}
+
+impl ModeStateInner {
+    fn leader_for(&self) -> Option<Duration> {
+        self.leader_since.map(|since| since.elapsed())
+    }
 }
 
 /// This instance's current mode, shared between the negotiation logic and the negotiation server.
 #[derive(Debug, Clone)]
-pub(crate) struct ModeState(Arc<Mutex<ModeStateInner>>);
+pub(crate) struct ModeState {
+    inner: Arc<Mutex<ModeStateInner>>,
+    leader_yield_window: Duration,
+}
 
 impl ModeState {
-    fn new() -> Self {
-        Self(Arc::new(Mutex::new(ModeStateInner {
-            mode: Mode::Negotiating,
-            promised_to_follow: false,
-        })))
+    fn new(leader_yield_window: Duration) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(ModeStateInner {
+                mode: Mode::Negotiating,
+                promised_to_follow: false,
+                leader_since: None,
+                step_down: None,
+            })),
+            leader_yield_window,
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, ModeStateInner> {
         // the lock is never held across anything that can panic, but don't propagate poisoning anyway
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Returns the mode to report to the peer.
-    fn answer_query(&self, own_role: Role, peer_role: Role) -> Mode {
+    /// For how long we have been leader, if we are.
+    fn leader_for(&self) -> Option<Duration> {
+        self.lock().leader_for()
+    }
+
+    /// The signal telling the current leadership term to step down, if we are leader.
+    fn step_down_signal(&self) -> Option<Arc<Notify>> {
+        self.lock().step_down.clone()
+    }
+
+    /// Returns the mode (and leader duration) to report to the peer. `peer_leader_for` is set if
+    /// the peer is leader; if we are leader as well, the split brain is resolved here and we step
+    /// down if we are the one to yield.
+    fn answer_query(
+        &self,
+        own_role: Role,
+        peer_role: Role,
+        peer_leader_for: Option<Duration>,
+    ) -> (Mode, Option<Duration>) {
         let mut state = self.lock();
         if own_role == Role::Secondary
             && peer_role == Role::Primary
@@ -119,9 +200,39 @@ impl ModeState {
         {
             debug!("Primary asked for our mode while we are negotiating, promising to follow.");
             state.promised_to_follow = true;
-            return Mode::Follower;
+            return (Mode::Follower, None);
         }
-        state.mode
+
+        let own_leader_for = state.leader_for();
+
+        if let (Some(own_leader_for), Some(peer_leader_for)) = (own_leader_for, peer_leader_for) {
+            match resolve_split_brain(
+                own_role,
+                own_leader_for,
+                Some(peer_leader_for),
+                self.leader_yield_window,
+            ) {
+                SplitBrainResolution::StepDown => {
+                    warn!(
+                        "Peer is in leader mode as well and has been leading for {} while we only took the lead {} ago. Stepping down …",
+                        secs(peer_leader_for),
+                        secs(own_leader_for)
+                    );
+                    if let Some(step_down) = &state.step_down {
+                        step_down.notify_one();
+                    }
+                }
+                SplitBrainResolution::KeepLeading => {
+                    warn!(
+                        "Peer is in leader mode as well (leading for {}, we have been leading for {}), expecting it to step down …",
+                        secs(peer_leader_for),
+                        secs(own_leader_for)
+                    );
+                }
+            }
+        }
+
+        (state.mode, own_leader_for)
     }
 
     /// Commits the outcome of a negotiation, honouring a promise to follow made in the meantime.
@@ -137,6 +248,10 @@ impl ModeState {
         state.promised_to_follow = false;
         let previous = state.mode;
         state.mode = decision.into();
+        if decision == Decision::Leader {
+            state.leader_since = Some(Instant::now());
+            state.step_down = Some(Arc::new(Notify::new()));
+        }
         (decision, previous)
     }
 
@@ -144,6 +259,8 @@ impl ModeState {
         let mut state = self.lock();
         let previous = state.mode;
         state.mode = Mode::Negotiating;
+        state.leader_since = None;
+        state.step_down = None;
         previous
     }
 }
@@ -167,7 +284,7 @@ async fn run_main(subsys: Subsystem, config: Config, stats: StatsSender) -> Resu
         config.instance_name, config.role, config.peer_address, config.peer_negotiation_port
     );
 
-    let mode = ModeState::new();
+    let mode = ModeState::new(config.leader_yield_window);
 
     // the server must be up before we start negotiating, so the peer can always reach us while we do
     start_server(&subsys, &config, mode.clone())
@@ -175,15 +292,24 @@ async fn run_main(subsys: Subsystem, config: Config, stats: StatsSender) -> Resu
         .wrap_err("failed to start role negotiation server")?;
 
     let mut rapid_failures = 0usize;
+    // set when we stepped down because of a split brain: the peer is leading, so follow it
+    // right away instead of negotiating, which might take the lead again on a flaky network
+    let mut follow_peer = false;
 
     while !subsys.is_shut_down() {
         stats.candidate().await;
 
-        let Some(decision) = negotiate(&config)
-            .or_cancel_on(subsys.shutdown_requested())
-            .await
-        else {
-            break;
+        let decision = if std::mem::take(&mut follow_peer) {
+            info!("Following the peer we stepped down for …");
+            Decision::Follower
+        } else {
+            let Some(decision) = negotiate(&config)
+                .or_cancel_on(subsys.shutdown_requested())
+                .await
+            else {
+                break;
+            };
+            decision
         };
 
         let (decision, previous) = mode.commit(decision);
@@ -193,9 +319,10 @@ async fn run_main(subsys: Subsystem, config: Config, stats: StatsSender) -> Resu
         match decision {
             Decision::Leader => {
                 stats.leader().await;
-                lead(&subsys, &config)
+                follow_peer = lead(&subsys, &config, &mode)
                     .await
-                    .wrap_err("error while running as leader")?;
+                    .wrap_err("error while running as leader")?
+                    == LeadOutcome::SteppedDown;
             }
             Decision::Follower => {
                 stats.follower().await;
@@ -257,7 +384,7 @@ async fn negotiate(config: &Config) -> Decision {
     let deadline = Instant::now() + config.negotiation_timeout;
 
     loop {
-        let peer_mode = query_peer_mode(config).await;
+        let peer_mode = query_peer(config, None).await.map(|status| status.mode);
         let deadline_passed = Instant::now() >= deadline;
 
         let decision = match config.role {
@@ -313,19 +440,29 @@ fn decide_as_secondary(peer_mode: Option<Mode>, deadline_passed: bool) -> Option
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeadOutcome {
+    /// Shutdown was requested.
+    Stopped,
+    /// We stepped down because of a split brain; the peer is leading.
+    SteppedDown,
+}
+
 /// Runs worterbuch in leader mode until shutdown or until stepping down due to a split brain.
 ///
 /// Returns an error if the worterbuch process exits on its own, which makes the orchestrator exit
 /// with a non-zero exit code.
-async fn lead(subsys: &Subsystem, config: &Config) -> Result<()> {
+async fn lead(subsys: &Subsystem, config: &Config, mode: &ModeState) -> Result<LeadOutcome> {
     let Some(mut proc_manager) =
         ChildProcessManager::new(subsys, "wb-server-leader", ExitPolicy::Return)
     else {
-        return Ok(());
+        return Ok(LeadOutcome::Stopped);
     };
 
     info!("Starting worterbuch server in leader mode …");
     proc_manager.restart(leader_cmd(config)).await;
+
+    let step_down = mode.step_down_signal().unwrap_or_default();
 
     let check_split_brain = config.role == Role::Secondary;
     let mut split_brain_check = interval(config.split_brain_check_interval);
@@ -334,6 +471,7 @@ async fn lead(subsys: &Subsystem, config: &Config) -> Result<()> {
     split_brain_check.tick().await;
 
     let mut process_exited = false;
+    let mut outcome = LeadOutcome::Stopped;
 
     loop {
         select! {
@@ -343,10 +481,30 @@ async fn lead(subsys: &Subsystem, config: &Config) -> Result<()> {
                 process_exited = true;
                 break;
             },
+            _ = step_down.notified() => {
+                error!("Split brain resolved in favour of the peer, stepping down …");
+                outcome = LeadOutcome::SteppedDown;
+                break;
+            },
             _ = split_brain_check.tick(), if check_split_brain => {
-                if query_peer_mode(config).await == Some(Mode::Leader) {
-                    error!("Primary is in leader mode as well, we are in a split brain situation! Stepping down …");
-                    break;
+                let own_leader_for = mode.leader_for().unwrap_or_default();
+                if let Some(peer) = query_peer(config, Some(own_leader_for)).await
+                    && peer.mode == Mode::Leader
+                {
+                    match resolve_split_brain(config.role, own_leader_for, peer.leader_for, config.leader_yield_window) {
+                        SplitBrainResolution::StepDown => {
+                            error!("Primary is in leader mode as well, we are in a split brain situation! Stepping down …");
+                            outcome = LeadOutcome::SteppedDown;
+                            break;
+                        }
+                        SplitBrainResolution::KeepLeading => {
+                            warn!(
+                                "Primary is in leader mode as well, but only took the lead {} ago while we have been leading for {}. Keeping the lead, expecting the primary to step down …",
+                                secs(peer.leader_for.unwrap_or_default()),
+                                secs(own_leader_for)
+                            );
+                        }
+                    }
                 }
             },
         }
@@ -363,7 +521,7 @@ async fn lead(subsys: &Subsystem, config: &Config) -> Result<()> {
         );
     }
 
-    Ok(())
+    Ok(outcome)
 }
 
 async fn follow(subsys: &Subsystem, config: &Config) -> Result<()> {
@@ -448,10 +606,10 @@ mod test {
 
     #[test]
     fn negotiating_secondary_promises_to_follow_primary() {
-        let state = ModeState::new();
+        let state = ModeState::new(WINDOW);
         assert_eq!(
-            state.answer_query(Role::Secondary, Role::Primary),
-            Mode::Follower
+            state.answer_query(Role::Secondary, Role::Primary, None),
+            (Mode::Follower, None)
         );
         // our own query found the primary unreachable, but we promised to follow
         assert_eq!(state.commit(Decision::Leader).0, Decision::Follower);
@@ -459,20 +617,118 @@ mod test {
         state.reset();
         assert_eq!(state.commit(Decision::Leader).0, Decision::Leader);
         // a leading secondary reports the truth
-        assert_eq!(
-            state.answer_query(Role::Secondary, Role::Primary),
-            Mode::Leader
-        );
+        let (mode, leader_for) = state.answer_query(Role::Secondary, Role::Primary, None);
+        assert_eq!(mode, Mode::Leader);
+        assert!(leader_for.is_some());
     }
 
     #[test]
     fn primary_does_not_promise_anything() {
-        let state = ModeState::new();
+        let state = ModeState::new(WINDOW);
         assert_eq!(
-            state.answer_query(Role::Primary, Role::Secondary),
-            Mode::Negotiating
+            state.answer_query(Role::Primary, Role::Secondary, None),
+            (Mode::Negotiating, None)
         );
         assert_eq!(state.commit(Decision::Leader).0, Decision::Leader);
+    }
+
+    const WINDOW: Duration = Duration::from_secs(60);
+
+    fn s(secs: u64) -> Duration {
+        Duration::from_secs(secs)
+    }
+
+    /// Resolves from both sides and checks the results are complementary.
+    fn resolve_both(primary_for: Duration, secondary_for: Duration, window: Duration) -> Role {
+        let primary = resolve_split_brain(Role::Primary, primary_for, Some(secondary_for), window);
+        let secondary =
+            resolve_split_brain(Role::Secondary, secondary_for, Some(primary_for), window);
+        assert_ne!(
+            primary, secondary,
+            "both instances must not decide the same"
+        );
+        if primary == SplitBrainResolution::StepDown {
+            Role::Primary
+        } else {
+            Role::Secondary
+        }
+    }
+
+    #[test]
+    fn new_primary_yields_to_established_secondary() {
+        // the primary took the lead 3s ago, the secondary has been leading for an hour
+        assert_eq!(resolve_both(s(3), s(3600), WINDOW), Role::Primary);
+        // the secondary has only just left the window
+        assert_eq!(resolve_both(s(59), s(60), WINDOW), Role::Primary);
+    }
+
+    #[test]
+    fn new_secondary_yields_to_established_primary() {
+        assert_eq!(resolve_both(s(3600), s(3), WINDOW), Role::Secondary);
+    }
+
+    #[test]
+    fn secondary_steps_down_by_default() {
+        // both are within the window
+        assert_eq!(resolve_both(s(10), s(50), WINDOW), Role::Secondary);
+        assert_eq!(resolve_both(s(50), s(10), WINDOW), Role::Secondary);
+        // both are outside the window
+        assert_eq!(resolve_both(s(60), s(3600), WINDOW), Role::Secondary);
+        assert_eq!(resolve_both(s(3600), s(60), WINDOW), Role::Secondary);
+        // equal durations, including both just having taken the lead
+        assert_eq!(resolve_both(s(5), s(5), WINDOW), Role::Secondary);
+        assert_eq!(resolve_both(s(0), s(0), WINDOW), Role::Secondary);
+        // feature disabled
+        assert_eq!(resolve_both(s(3), s(3600), Duration::ZERO), Role::Secondary);
+    }
+
+    #[test]
+    fn peer_without_leader_duration_gets_default_resolution() {
+        // a peer running the previous version does not report its leader duration
+        assert_eq!(
+            resolve_split_brain(Role::Primary, s(3), None, WINDOW),
+            SplitBrainResolution::KeepLeading
+        );
+        assert_eq!(
+            resolve_split_brain(Role::Secondary, s(3600), None, WINDOW),
+            SplitBrainResolution::StepDown
+        );
+    }
+
+    #[tokio::test]
+    async fn yielding_leader_gets_step_down_signal() {
+        let state = ModeState::new(WINDOW);
+        state.commit(Decision::Leader);
+        let step_down = state.step_down_signal().expect("no step down signal");
+        // the secondary asks, reporting it has been leading for an hour
+        let (mode, _) = state.answer_query(Role::Primary, Role::Secondary, Some(s(3600)));
+        assert_eq!(mode, Mode::Leader);
+        tokio::time::timeout(Duration::from_secs(1), step_down.notified())
+            .await
+            .expect("primary was not told to step down");
+        // the signal does not leak into the next leadership term
+        state.reset();
+        state.commit(Decision::Leader);
+        let next_term = state.step_down_signal().expect("no step down signal");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), next_term.notified())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn established_leader_does_not_get_step_down_signal() {
+        let state = ModeState::new(WINDOW);
+        state.commit(Decision::Leader);
+        let step_down = state.step_down_signal().expect("no step down signal");
+        // the secondary only just took the lead
+        state.answer_query(Role::Primary, Role::Secondary, Some(Duration::ZERO));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), step_down.notified())
+                .await
+                .is_err()
+        );
     }
 
     #[test]

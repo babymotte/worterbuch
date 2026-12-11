@@ -61,7 +61,13 @@ impl fmt::Display for Mode {
 #[serde(rename_all = "camelCase")]
 pub enum Request {
     #[serde(rename_all = "camelCase")]
-    QueryMode { instance_name: String, role: Role },
+    QueryMode {
+        instance_name: String,
+        role: Role,
+        /// For how long the requesting instance has been leader (in ms), if it is leader.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        leader_for_ms: Option<u64>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,7 +78,22 @@ pub enum Response {
         instance_name: String,
         role: Role,
         mode: Mode,
+        /// For how long the responding instance has been leader (in ms), if it is leader.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        leader_for_ms: Option<u64>,
     },
+}
+
+/// What the peer reported about itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerStatus {
+    pub mode: Mode,
+    /// For how long the peer has been leader, if it is leader.
+    pub leader_for: Option<Duration>,
+}
+
+fn to_millis(duration: Option<Duration>) -> Option<u64> {
+    duration.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 async fn read_message<T, R>(reader: &mut R) -> Result<Option<T>>
@@ -204,18 +225,24 @@ async fn serve_client(
             Request::QueryMode {
                 instance_name: peer_name,
                 role: peer_role,
+                leader_for_ms: peer_leader_for_ms,
             } => {
                 if peer_role == role {
                     error!(
                         "Instance '{peer_name}' is configured with the same role as we are ({role}). This is a misconfiguration, exactly one instance must be primary and one secondary!"
                     );
                 }
-                let current_mode = mode.answer_query(role, peer_role);
+                let (current_mode, leader_for) = mode.answer_query(
+                    role,
+                    peer_role,
+                    peer_leader_for_ms.map(Duration::from_millis),
+                );
                 debug!("Instance '{peer_name}' ({peer_role}) asked for our mode: {current_mode}");
                 let response = Response::Mode {
                     instance_name: instance_name.to_owned(),
                     role,
                     mode: current_mode,
+                    leader_for_ms: to_millis(leader_for),
                 };
                 write_message(&mut tx, &response).await?;
             }
@@ -225,13 +252,19 @@ async fn serve_client(
     Ok(())
 }
 
-/// Connects to the peer orchestrator and asks it which mode it is in.
+/// Connects to the peer orchestrator and asks it which mode it is in. `leader_for` tells the peer
+/// for how long we have been leader, if we are.
 ///
 /// Returns `None` if the peer could not be reached or did not respond in time.
 #[instrument(level = Level::DEBUG, skip(config), fields(peer = %config.peer_address), ret)]
-pub async fn query_peer_mode(config: &Config) -> Option<Mode> {
-    match timeout(config.connect_timeout * 2, try_query_peer_mode(config)).await {
-        Ok(Ok(mode)) => Some(mode),
+pub async fn query_peer(config: &Config, leader_for: Option<Duration>) -> Option<PeerStatus> {
+    match timeout(
+        config.connect_timeout * 2,
+        try_query_peer(config, leader_for),
+    )
+    .await
+    {
+        Ok(Ok(status)) => Some(status),
         Ok(Err(e)) => {
             debug!("Could not get mode of peer: {e:?}");
             None
@@ -243,7 +276,7 @@ pub async fn query_peer_mode(config: &Config) -> Option<Mode> {
     }
 }
 
-async fn try_query_peer_mode(config: &Config) -> Result<Mode> {
+async fn try_query_peer(config: &Config, leader_for: Option<Duration>) -> Result<PeerStatus> {
     let addr = (config.peer_address.as_str(), config.peer_negotiation_port);
     let stream = timeout(config.connect_timeout, TcpStream::connect(addr))
         .await
@@ -264,6 +297,7 @@ async fn try_query_peer_mode(config: &Config) -> Result<Mode> {
         &Request::QueryMode {
             instance_name: config.instance_name.clone(),
             role: config.role,
+            leader_for_ms: to_millis(leader_for),
         },
     )
     .await?;
@@ -272,6 +306,7 @@ async fn try_query_peer_mode(config: &Config) -> Result<Mode> {
         instance_name,
         role,
         mode,
+        leader_for_ms,
     }) = read_message::<Response, _>(&mut rx).await?
     else {
         bail!("peer closed the connection without responding");
@@ -285,7 +320,10 @@ async fn try_query_peer_mode(config: &Config) -> Result<Mode> {
 
     debug!("Peer instance '{instance_name}' ({role}) is in mode {mode}.");
 
-    Ok(mode)
+    Ok(PeerStatus {
+        mode,
+        leader_for: leader_for_ms.map(Duration::from_millis),
+    })
 }
 
 #[cfg(test)]
@@ -297,6 +335,7 @@ mod test {
         let req = Request::QueryMode {
             instance_name: "a".to_owned(),
             role: Role::Primary,
+            leader_for_ms: None,
         };
         assert_eq!(
             serde_json::to_string(&req).expect("serialization failed"),
@@ -306,10 +345,29 @@ mod test {
             instance_name: "b".to_owned(),
             role: Role::Secondary,
             mode: Mode::Leader,
+            leader_for_ms: Some(1500),
         };
         assert_eq!(
             serde_json::to_string(&resp).expect("serialization failed"),
-            r#"{"mode":{"instanceName":"b","role":"secondary","mode":"leader"}}"#
+            r#"{"mode":{"instanceName":"b","role":"secondary","mode":"leader","leaderForMs":1500}}"#
+        );
+    }
+
+    #[test]
+    fn messages_without_leader_duration_are_accepted() {
+        // as sent by an instance running the previous version
+        let resp: Response = serde_json::from_str(
+            r#"{"mode":{"instanceName":"b","role":"secondary","mode":"leader"}}"#,
+        )
+        .expect("deserialization failed");
+        assert_eq!(
+            resp,
+            Response::Mode {
+                instance_name: "b".to_owned(),
+                role: Role::Secondary,
+                mode: Mode::Leader,
+                leader_for_ms: None,
+            }
         );
     }
 }

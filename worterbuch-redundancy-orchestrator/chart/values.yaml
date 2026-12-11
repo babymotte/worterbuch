@@ -94,6 +94,9 @@ negotiation:
   connectTimeout: 1000
   negotiationTimeout: 10000
   splitBrainCheckInterval: 2000
+  # how long after taking the lead an instance yields to a peer that has been leading for longer
+  # than that, if both are leading (0 disables this: the secondary always steps down)
+  leaderYieldWindow: 60000
 
 livenessProbe:
   httpGet:
