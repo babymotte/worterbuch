@@ -2666,7 +2666,12 @@ mod test {
                     ClientWriteCommand::Set("m/created".to_owned(), json!(8)),
                     ClientWriteCommand::Set("b/c".to_owned(), json!(41)),
                 ] {
-                    assert!(sync.process(change(command), &mut wb).await.unwrap().is_none());
+                    assert!(
+                        sync.process(change(command), &mut wb)
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
                 }
                 // nothing is applied until the snapshot is complete
                 assert!(wb.get(&"m/created".to_owned()).is_err());

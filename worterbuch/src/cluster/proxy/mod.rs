@@ -24,8 +24,8 @@ use crate::{
     cluster::{
         LeaderState, Mode,
         protocol::{
-            ClusterStateChange, Connected, Handshake, LeaderMessage, LeaderWelcome,
-            ProxyHandshake, ProxyId, ProxyMessage, locks::Locks,
+            ClusterStateChange, Connected, Handshake, LeaderMessage, LeaderWelcome, ProxyHandshake,
+            ProxyId, ProxyMessage, locks::Locks,
         },
         proxy::connection::{LeaderConnection, PendingRequest, apply_leader_change},
         shutdown,

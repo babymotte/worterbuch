@@ -45,8 +45,8 @@ use worterbuch_client::ClientInfo;
 use worterbuch_common::{
     ClientId, INTERNAL_CLIENT_ID,
     protocol::v1::{
-        Ack, ClientMessage, InternalAction, Key, Method, ServerMessage, Set, Trace,
-        TransactionId, Value,
+        Ack, ClientMessage, InternalAction, Key, Method, ServerMessage, Set, Trace, TransactionId,
+        Value,
     },
     socket::{TcpSocketConfig, create_tcp_server_socket},
     write_line_and_flush,

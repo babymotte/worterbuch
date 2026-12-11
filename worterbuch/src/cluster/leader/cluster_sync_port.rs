@@ -818,7 +818,10 @@ mod test {
         drop(commands_tx);
 
         let messages = reader.await.into_diagnostic()?;
-        assert!(matches!(messages.first(), Some(LeaderMessage::InitStart(_))));
+        assert!(matches!(
+            messages.first(),
+            Some(LeaderMessage::InitStart(_))
+        ));
         assert!(matches!(messages.last(), Some(LeaderMessage::InitEnd)));
 
         let mut changes = Vec::new();
