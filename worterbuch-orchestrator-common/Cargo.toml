@@ -1,6 +1,6 @@
 [package]
 name = "worterbuch-orchestrator-common"
-version = "1.7.0-rc.19"
+version = "1.7.0-rc.20"
 edition = "2024"
 authors = ["Michael Bachmann <mbachmann@bbmsoft.net>"]
 description = "Shared building blocks of the Wörterbuch cluster and redundancy orchestrators."
