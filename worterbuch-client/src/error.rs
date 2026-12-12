@@ -22,6 +22,8 @@ use std::fmt;
 use tokio::sync::broadcast;
 use worterbuch_common::protocol::v1::Err;
 
+pub use worterbuch_common::error::*;
+
 #[derive(Debug)]
 pub enum SubscriptionError {
     #[cfg(feature = "tokio")]
