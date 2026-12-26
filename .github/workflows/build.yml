@@ -135,7 +135,9 @@ jobs:
           python="$(command -v python3 || command -v python)"
           "$python" .github/scripts/collect-licenses.py \
             "$out/THIRD-PARTY-LICENSES.txt" ${{ matrix.target }} ${{ matrix.args }}
-          cp LICENSE "$out/LICENSE"
+          # commercial builds are not distributed under the AGPL
+          cp "${{ contains(matrix.label, 'commercial') && '.github/licenses/commercial.txt' || 'LICENSE' }}" \
+            "$out/LICENSE"
           # the rust standard library is linked into every binary, its notices
           # come with the toolchain
           cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" \

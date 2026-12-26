@@ -1,0 +1,16 @@
+Wörterbuch - Commercial Edition
+Copyright (C) 2024-2026 Michael Bachmann
+
+This copy of Wörterbuch is provided under a commercial license. Your rights to
+use, copy and distribute it are set out in the license agreement between you
+and the licensor. This file is not that agreement and does not grant any rights
+by itself. If you do not have a license agreement, please contact the licensor
+via https://github.com/babymotte/worterbuch.
+
+Third party components contained in this software remain under their own
+licenses, which are not restricted by the license agreement. They are listed,
+together with their license texts and the locations of their source code, in
+THIRD-PARTY-LICENSES.txt and RUST-STD-LICENSES.html.
+
+Wörterbuch is also available separately under the GNU Affero General Public
+License, version 3 or later, at https://github.com/babymotte/worterbuch.
