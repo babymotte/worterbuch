@@ -41,6 +41,8 @@ env:
     wbdel wbdiscover wbget wbjson wbls wblssub wbpdel wbpget wbpls wbpsub
     wbpub wbpubs wbset wbsets wbspub wbsub
     wbtui
+  # license information that goes into every zip next to the binaries
+  LICENSE_FILES: LICENSE THIRD-PARTY-LICENSES.txt RUST-STD-LICENSES.html
 
 jobs:
   docker:
@@ -123,12 +125,28 @@ jobs:
           ${{ matrix.cross && 'cross' || 'cargo' }} build --release --locked
           --target ${{ matrix.target }} ${{ matrix.args }}
 
-      - name: Package binaries
+      # The licenses of most dependencies require their text to be shipped with
+      # the binaries. Fails if a dependency has no license text, see the script.
+      - name: Collect licenses
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="target/${{ matrix.target }}/release"
+          python="$(command -v python3 || command -v python)"
+          "$python" .github/scripts/collect-licenses.py \
+            "$out/THIRD-PARTY-LICENSES.txt" ${{ matrix.target }} ${{ matrix.args }}
+          cp LICENSE "$out/LICENSE"
+          # the rust standard library is linked into every binary, its notices
+          # come with the toolchain
+          cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" \
+            "$out/RUST-STD-LICENSES.html"
+
+      - name: Package
         shell: bash
         run: |
           set -euo pipefail
           zip_name="worterbuch-${{ matrix.label }}${{ matrix.target }}.zip"
-          files=()
+          files=($LICENSE_FILES)
           for b in $BINARIES; do files+=("$b${{ matrix.ext }}"); done
           cd "target/${{ matrix.target }}/release"
           if [[ "$RUNNER_OS" == "Windows" ]]; then

@@ -39,19 +39,32 @@ RUN cargo chef cook -p worterbuch-redundancy-orchestrator --release --recipe-pat
 COPY . .
 RUN cargo build -p worterbuch-redundancy-orchestrator --release
 
+# license texts that have to be shipped with the binaries (the prebuilt ones come
+# with their own, see .github/workflows/build.yml)
+FROM rust:1-trixie AS wbro-licenses
+WORKDIR /app
+COPY . .
+RUN mkdir /licenses \
+    && python3 .github/scripts/collect-licenses.py /licenses/THIRD-PARTY-LICENSES.txt "$(rustc -vV | sed -n 's/^host: //p')" \
+    && cp LICENSE /licenses/ \
+    && cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" /licenses/RUST-STD-LICENSES.html
+
 FROM scratch AS binaries-source
 COPY --from=wbro-builder /app/target/release/worterbuch-redundancy-orchestrator /
+COPY --from=wbro-licenses /licenses/ /licenses/
 
 FROM scratch AS binaries-prebuilt
 ARG TARGETPLATFORM
 ARG DIST=dist
 COPY ${DIST}/${TARGETPLATFORM}/worterbuch-redundancy-orchestrator /
+COPY ${DIST}/${TARGETPLATFORM}/LICENSE ${DIST}/${TARGETPLATFORM}/THIRD-PARTY-LICENSES.txt ${DIST}/${TARGETPLATFORM}/RUST-STD-LICENSES.html /licenses/
 
 FROM binaries-${BINARIES} AS binaries
 
 FROM ${BASE_IMAGE}:${WORTERBUCH_VERSION}
 WORKDIR /app
 COPY --from=binaries --chmod=755 /worterbuch-redundancy-orchestrator /usr/local/bin/
+COPY --from=binaries /licenses/ /usr/share/doc/worterbuch-redundancy-orchestrator/
 ENV WORTERBUCH_LOG=info,worterbuch_orchestrator_common::stats=warn
 ENV WORTERBUCH_TRACING=info,worterbuch_redundancy_orchestrator=debug,worterbuch_orchestrator_common=debug,worterbuch=debug
 ENV WBREDUNDANCY_NEGOTIATION_PORT=8181

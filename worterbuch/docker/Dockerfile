@@ -37,8 +37,19 @@ RUN cargo chef cook -p worterbuch --release --recipe-path recipe.json
 COPY . .
 RUN cargo build -p worterbuch --release
 
+# license texts that have to be shipped with the binaries (the prebuilt ones come
+# with their own, see .github/workflows/build.yml)
+FROM rust:1-trixie AS worterbuch-licenses
+WORKDIR /app
+COPY . .
+RUN mkdir /licenses \
+    && python3 .github/scripts/collect-licenses.py /licenses/THIRD-PARTY-LICENSES.txt "$(rustc -vV | sed -n 's/^host: //p')" \
+    && cp LICENSE /licenses/ \
+    && cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" /licenses/RUST-STD-LICENSES.html
+
 FROM scratch AS binaries-source
 COPY --from=worterbuch-builder /app/target/release/worterbuch /
+COPY --from=worterbuch-licenses /licenses/ /licenses/
 
 FROM scratch AS binaries-prebuilt
 ARG TARGETPLATFORM
@@ -46,6 +57,7 @@ ARG TARGETPLATFORM
 # for the wb-pro image
 ARG DIST=dist
 COPY ${DIST}/${TARGETPLATFORM}/worterbuch /
+COPY ${DIST}/${TARGETPLATFORM}/LICENSE ${DIST}/${TARGETPLATFORM}/THIRD-PARTY-LICENSES.txt ${DIST}/${TARGETPLATFORM}/RUST-STD-LICENSES.html /licenses/
 
 FROM binaries-${BINARIES} AS binaries
 
@@ -55,6 +67,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=binaries --chmod=755 /worterbuch /usr/local/bin/
+COPY --from=binaries /licenses/ /usr/share/doc/worterbuch/
 COPY --chmod=755 worterbuch/docker/wb-perf-top.sh /usr/local/bin/wb-perf-top
 ENV WORTERBUCH_LOG=info
 ENV WORTERBUCH_TRACING=info,worterbuch=debug

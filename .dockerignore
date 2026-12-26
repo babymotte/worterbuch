@@ -5,6 +5,9 @@ log.conf
 .dockerignore
 /.git/*
 /.github/*
+# needed to collect the license texts for the images
+!/.github/licenses
+!/.github/scripts
 /.vscode/*
 /chart/*
 /worterbuch/flamegraph/*

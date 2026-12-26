@@ -36,19 +36,32 @@ RUN cargo chef cook -p worterbuch-cluster-orchestrator --release --recipe-path r
 COPY . .
 RUN cargo build -p worterbuch-cluster-orchestrator --release
 
+# license texts that have to be shipped with the binaries (the prebuilt ones come
+# with their own, see .github/workflows/build.yml)
+FROM rust:1-trixie AS wbco-licenses
+WORKDIR /app
+COPY . .
+RUN mkdir /licenses \
+    && python3 .github/scripts/collect-licenses.py /licenses/THIRD-PARTY-LICENSES.txt "$(rustc -vV | sed -n 's/^host: //p')" \
+    && cp LICENSE /licenses/ \
+    && cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" /licenses/RUST-STD-LICENSES.html
+
 FROM scratch AS binaries-source
 COPY --from=wbco-builder /app/target/release/worterbuch-cluster-orchestrator /
+COPY --from=wbco-licenses /licenses/ /licenses/
 
 FROM scratch AS binaries-prebuilt
 ARG TARGETPLATFORM
 ARG DIST=dist
 COPY ${DIST}/${TARGETPLATFORM}/worterbuch-cluster-orchestrator /
+COPY ${DIST}/${TARGETPLATFORM}/LICENSE ${DIST}/${TARGETPLATFORM}/THIRD-PARTY-LICENSES.txt ${DIST}/${TARGETPLATFORM}/RUST-STD-LICENSES.html /licenses/
 
 FROM binaries-${BINARIES} AS binaries
 
 FROM ${BASE_IMAGE}:${WORTERBUCH_VERSION}
 WORKDIR /app
 COPY --from=binaries --chmod=755 /worterbuch-cluster-orchestrator /usr/local/bin/
+COPY --from=binaries /licenses/ /usr/share/doc/worterbuch-cluster-orchestrator/
 ENV WORTERBUCH_LOG=info,worterbuch_orchestrator_common::stats=warn
 ENV WORTERBUCH_TRACING=info,worterbuch_cluster_orchestrator=debug,worterbuch_orchestrator_common=debug,worterbuch=debug
 ENV WBCLUSTER_CONFIG_PATH=/cfg/config.yaml
