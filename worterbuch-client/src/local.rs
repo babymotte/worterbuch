@@ -68,9 +68,12 @@ impl LocalClientSocket {
         api: impl WbApi + Send + Sync + 'static,
         crx: mpsc::UnboundedReceiver<ClientMessage>,
         stx: mpsc::UnboundedSender<ServerMessage>,
+        closed_tx: oneshot::Sender<()>,
     ) {
-        let future = forward_loop(api, crx, stx);
-        spawn(future);
+        spawn(async move {
+            forward_loop(api, crx, stx).await;
+            let _ = closed_tx.send(());
+        });
     }
 }
 

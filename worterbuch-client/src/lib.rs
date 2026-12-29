@@ -266,6 +266,10 @@ impl ClientSocket {
         ClientSocket::Quic(Box::new(socket))
     }
 
+    fn is_local(&self) -> bool {
+        matches!(self, ClientSocket::Local(_))
+    }
+
     fn local(socket: LocalClientSocket) -> ClientSocket {
         ClientSocket::Local(Box::new(socket))
     }
@@ -1394,14 +1398,14 @@ fn to_socket_addrs(addrs: &[String]) -> Box<[SocketAddr]> {
 pub fn local_client_wrapper(api: impl WbApi + Send + Sync + 'static) -> Worterbuch {
     let cancellation_token = CancellationToken::new();
     let (commands_tx, cmd_rx) = mpsc::channel(1);
-    let (disco_tx, disco_rx) = oneshot::channel();
+    let (closed_tx, closed_rx) = oneshot::channel();
 
     let (ctx, crx) = mpsc::unbounded_channel();
     let (stx, srx) = mpsc::unbounded_channel();
 
-    LocalClientSocket::spawn_api_forward_loop(api, crx, stx);
+    LocalClientSocket::spawn_api_forward_loop(api, crx, stx, closed_tx);
 
-    let local_socket = LocalClientSocket::new(ctx, srx, disco_rx);
+    let local_socket = LocalClientSocket::new(ctx, srx, closed_rx);
     let client_socket = ClientSocket::local(local_socket);
     let config = Config::new();
 
@@ -1412,7 +1416,6 @@ pub fn local_client_wrapper(api: impl WbApi + Send + Sync + 'static) -> Worterbu
         } else {
             debug!("Connection closed.");
         }
-        let _ = disco_tx.send(());
     });
 
     Worterbuch(Arc::new(WorterbuchConnection {
@@ -2387,12 +2390,18 @@ async fn run(
             },
             ws_msg = client_socket.receive_msg() => {
                 match process_incoming_server_message(ws_msg, &mut callbacks).await {
-                    Ok(ControlFlow::Break(_)) => break,
-                    Err(e) => {
-                        error!("Error processing server message: {e}");
-                        break;
+                    ControlFlow::Continue(msg) => {
+                        trace!("websocket message processing done");
+                        // All local clients share one client ID, so their subscription IDs are not
+                        // unique and unsubscribing could end the subscription of another one.
+                        if let Some(msg) = msg
+                            && !client_socket.is_local()
+                            && let Err(e) = client_socket.send_msg(msg, config.use_backpressure).await {
+                                error!("Error sending message to server: {e}");
+                                break;
+                            }
                     },
-                    _ => trace!("websocket message processing done")
+                    ControlFlow::Break(_) => break,
                 }
             },
             cmd = cmd_rx.recv() => {
@@ -2411,6 +2420,11 @@ async fn run(
             }
         }
     }
+
+    // Nobody is going to answer pending or queued requests anymore. Drop them before closing the socket,
+    // so that their callers get an error right away, no matter how long closing takes.
+    drop(callbacks);
+    drop(cmd_rx);
 
     client_socket.close().await?;
 
@@ -2764,33 +2778,35 @@ async fn process_incoming_command(
     }
 }
 
-#[instrument(skip(callbacks), level = "trace", err)]
+/// Returns the message to send to the server in response, if any.
+#[instrument(skip(callbacks), level = "trace")]
 async fn process_incoming_server_message(
     msg: ConnectionResult<Option<ServerMessage>>,
     callbacks: &mut Callbacks,
-) -> ConnectionResult<ControlFlow<()>> {
+) -> ControlFlow<(), Option<ClientMessage>> {
     match msg {
         Ok(Some(msg)) => {
             deliver_generic(&msg, callbacks);
+            let mut response = None;
             match msg {
-                ServerMessage::State(state) => deliver_state(state, callbacks).await?,
-                ServerMessage::CState(state) => deliver_cstate(state, callbacks).await?,
-                ServerMessage::PState(pstate) => deliver_pstate(pstate, callbacks).await?,
-                ServerMessage::LsState(ls) => deliver_ls(ls, callbacks).await?,
+                ServerMessage::State(state) => response = deliver_state(state, callbacks).await,
+                ServerMessage::CState(state) => deliver_cstate(state, callbacks).await,
+                ServerMessage::PState(pstate) => response = deliver_pstate(pstate, callbacks).await,
+                ServerMessage::LsState(ls) => response = deliver_ls(ls, callbacks).await,
                 ServerMessage::Err(err) => deliver_err(err, callbacks).await,
                 ServerMessage::Ack(ack) => deliver_ack(ack, callbacks).await,
                 ServerMessage::LockLost(lock_lost) => deliver_lock_lost(lock_lost, callbacks).await,
                 ServerMessage::Welcome(_) | ServerMessage::Authorized(_) => (),
             }
-            Ok(ControlFlow::Continue(()))
+            ControlFlow::Continue(response)
         }
         Ok(None) => {
             warn!("Connection closed.");
-            Ok(ControlFlow::Break(()))
+            ControlFlow::Break(())
         }
         Err(e) => {
             error!("Error receiving message: {e}");
-            Ok(ControlFlow::Break(()))
+            ControlFlow::Break(())
         }
     }
 }
@@ -2806,8 +2822,10 @@ fn deliver_generic(msg: &ServerMessage, callbacks: &mut Callbacks) {
     });
 }
 
-#[instrument(skip(callbacks), level = "trace", err)]
-async fn deliver_state(state: State, callbacks: &mut Callbacks) -> ConnectionResult<()> {
+/// If the receiver of a subscription was dropped, the subscription is removed and the message that
+/// unsubscribes it from the server is returned. The same goes for [`deliver_pstate`] and [`deliver_ls`].
+#[instrument(skip(callbacks), level = "trace")]
+async fn deliver_state(state: State, callbacks: &mut Callbacks) -> Option<ClientMessage> {
     if let Some(cb) = callbacks.state.remove(&state.transaction_id) {
         let _ = cb.send(Ok(state.clone()));
     }
@@ -2817,42 +2835,58 @@ async fn deliver_state(state: State, callbacks: &mut Callbacks) -> ConnectionRes
             StateEvent::Value(v) => Some(v),
             StateEvent::Deleted(_) => None,
         };
-        cb.send(value)?;
+        if cb.send(value).is_err() {
+            let transaction_id = state.transaction_id;
+            debug!("Receiver of subscription {transaction_id} was dropped, unsubscribing.");
+            callbacks.sub.remove(&transaction_id);
+            return Some(ClientMessage::Unsubscribe(Unsubscribe { transaction_id }));
+        }
     }
-    Ok(())
+    None
 }
 
-#[instrument(skip(callbacks), level = "trace", err)]
-async fn deliver_cstate(state: CState, callbacks: &mut Callbacks) -> ConnectionResult<()> {
+#[instrument(skip(callbacks), level = "trace")]
+async fn deliver_cstate(state: CState, callbacks: &mut Callbacks) {
     if let Some(cb) = callbacks.cstate.remove(&state.transaction_id) {
         let _ = cb.send(Ok(state));
     }
-    Ok(())
 }
 
-#[instrument(skip(callbacks), level = "trace", err)]
-async fn deliver_pstate(pstate: PState, callbacks: &mut Callbacks) -> ConnectionResult<()> {
+#[instrument(skip(callbacks), level = "trace")]
+async fn deliver_pstate(pstate: PState, callbacks: &mut Callbacks) -> Option<ClientMessage> {
     if let Some(cb) = callbacks.pstate.remove(&pstate.transaction_id) {
         let _ = cb.send(Ok(pstate.clone()));
     }
 
-    if let Some(cb) = callbacks.psub.get(&pstate.transaction_id) {
-        cb.send(pstate.event)?;
+    if let Some(cb) = callbacks.psub.get(&pstate.transaction_id)
+        && cb.send(pstate.event).is_err()
+    {
+        let transaction_id = pstate.transaction_id;
+        debug!("Receiver of subscription {transaction_id} was dropped, unsubscribing.");
+        callbacks.psub.remove(&transaction_id);
+        return Some(ClientMessage::Unsubscribe(Unsubscribe { transaction_id }));
     }
-    Ok(())
+    None
 }
 
-#[instrument(skip(callbacks), level = "trace", err)]
-async fn deliver_ls(ls: LsState, callbacks: &mut Callbacks) -> ConnectionResult<()> {
+#[instrument(skip(callbacks), level = "trace")]
+async fn deliver_ls(ls: LsState, callbacks: &mut Callbacks) -> Option<ClientMessage> {
     if let Some(cb) = callbacks.lsstate.remove(&ls.transaction_id) {
         let _ = cb.send(Ok(ls.clone()));
     }
 
-    if let Some(cb) = callbacks.subls.get(&ls.transaction_id) {
-        cb.send(ls.children)?;
+    if let Some(cb) = callbacks.subls.get(&ls.transaction_id)
+        && cb.send(ls.children).is_err()
+    {
+        let transaction_id = ls.transaction_id;
+        debug!("Receiver of ls subscription {transaction_id} was dropped, unsubscribing.");
+        callbacks.subls.remove(&transaction_id);
+        return Some(ClientMessage::UnsubscribeLs(UnsubscribeLs {
+            transaction_id,
+        }));
     }
 
-    Ok(())
+    None
 }
 
 #[instrument(skip(callbacks), level = "trace", ret)]

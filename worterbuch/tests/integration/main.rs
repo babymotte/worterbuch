@@ -18,6 +18,7 @@
 //! All integration tests are compiled into a single test binary so that shared
 //! helpers in `test_common` are dead-code-checked as one crate and only linked once.
 
+mod client_connection_tests;
 mod persistence_json;
 mod persistence_redb;
 mod persistence_sqlite;
